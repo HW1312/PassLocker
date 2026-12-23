@@ -1,0 +1,349 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, Result, Secret, otp::OtpConfig, random_bytes};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EntryId([u8; 16]);
+
+impl EntryId {
+    pub fn generate() -> Result<Self> {
+        random_bytes().map(Self)
+    }
+}
+
+impl From<EntryId> for String {
+    fn from(id: EntryId) -> Self {
+        data_encoding::HEXLOWER.encode(&id.0)
+    }
+}
+
+impl TryFrom<String> for EntryId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        data_encoding::HEXLOWER
+            .decode(value.as_bytes())
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(Self)
+            .ok_or("invalid entry ID")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    pub browser: String,
+    pub profile: String,
+    pub name: String,
+}
+
+impl Source {
+    pub fn is_same_profile(&self, other: &Self) -> bool {
+        self.browser == other.browser && self.profile == other.profile
+    }
+}
+
+/// The names in the file must never change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    #[default]
+    Login,
+    ApiKey,
+    Token,
+    OauthClient,
+    SshKey,
+    Env,
+    Database,
+    Server,
+    RecoveryCodes,
+    Other,
+}
+
+impl EntryKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Login => "Password",
+            Self::ApiKey => "API key",
+            Self::Token => "Access token",
+            Self::OauthClient => "OAuth client",
+            Self::SshKey => "SSH key",
+            Self::Env => ".env file",
+            Self::Database => "Database",
+            Self::Server => "Server",
+            Self::RecoveryCodes => "Recovery codes",
+            Self::Other => "Other",
+        }
+    }
+
+    fn is_login(&self) -> bool {
+        *self == Self::Login
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldKind {
+    Text,
+    Hidden,
+    Block,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Field {
+    pub label: String,
+    pub kind: FieldKind,
+    pub value: Secret,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: EntryId,
+    #[serde(default, skip_serializing_if = "EntryKind::is_login")]
+    pub kind: EntryKind,
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: Secret,
+    #[serde(default)]
+    pub notes: Secret,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp: Option<OtpConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<Field>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<u64>,
+}
+
+impl Entry {
+    pub fn new(title: impl Into<String>, now: u64) -> Result<Self> {
+        Ok(Self {
+            id: EntryId::generate()?,
+            kind: EntryKind::Login,
+            title: title.into(),
+            url: String::new(),
+            username: String::new(),
+            password: Secret::default(),
+            notes: Secret::default(),
+            otp: None,
+            fields: Vec::new(),
+            sources: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        })
+    }
+
+    pub fn is_secret(&self) -> bool {
+        !self.kind.is_login()
+    }
+
+    pub fn is_code_only(&self) -> bool {
+        self.otp.is_some() && self.password.is_empty()
+    }
+
+    pub fn is_from(&self, source: &Source) -> bool {
+        self.sources
+            .iter()
+            .any(|other| other.is_same_profile(source))
+    }
+
+    fn matches(&self, needle_lowercase: &str) -> bool {
+        [&self.title, &self.url, &self.username]
+            .iter()
+            .any(|field| field.to_lowercase().contains(needle_lowercase))
+            || (self.is_secret() && self.kind.label().to_lowercase().contains(needle_lowercase))
+            || self.fields.iter().any(|field| {
+                field.kind == FieldKind::Text
+                    && field
+                        .value
+                        .expose()
+                        .to_lowercase()
+                        .contains(needle_lowercase)
+            })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultData {
+    #[serde(default)]
+    entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_lock_minutes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_screenshots: bool,
+}
+
+impl VaultData {
+    pub fn auto_lock_minutes(&self) -> u64 {
+        self.auto_lock_minutes.unwrap_or(5).clamp(1, 60)
+    }
+
+    pub fn set_auto_lock_minutes(&mut self, minutes: u64) {
+        self.auto_lock_minutes = Some(minutes);
+    }
+
+    pub fn get(&self, id: EntryId) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    pub fn active(&self) -> impl Iterator<Item = &Entry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.deleted_at.is_none())
+    }
+
+    pub fn trashed(&self) -> impl Iterator<Item = &Entry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.deleted_at.is_some())
+    }
+
+    pub fn search(&self, query: &str, in_trash: bool) -> Vec<&Entry> {
+        let needle = query.trim().to_lowercase();
+        let mut hits: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.deleted_at.is_some() == in_trash && entry.matches(&needle))
+            .collect();
+        hits.sort_by_cached_key(|entry| {
+            (entry.title.to_lowercase(), entry.username.to_lowercase())
+        });
+        hits
+    }
+
+    pub fn sources(&self) -> Vec<(Source, usize)> {
+        let mut found: Vec<(Source, usize)> = Vec::new();
+        for source in self.active().flat_map(|entry| &entry.sources) {
+            match found
+                .iter_mut()
+                .find(|(known, _)| known.is_same_profile(source))
+            {
+                Some((_, count)) => *count += 1,
+                None => found.push((source.clone(), 1)),
+            }
+        }
+        found.sort_by_cached_key(|(source, _)| {
+            (
+                source.browser.to_lowercase(),
+                source.name.to_lowercase(),
+                source.profile.clone(),
+            )
+        });
+        found
+    }
+
+    pub(crate) fn add_source(&mut self, id: EntryId, source: &Source) -> Result<()> {
+        let entry = self.get_mut(id)?;
+        if !entry.is_from(source) {
+            entry.sources.push(source.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rename_source(&mut self, current: &Source) {
+        for source in self.entries.iter_mut().flat_map(|entry| &mut entry.sources) {
+            if source.is_same_profile(current) {
+                source.name.clone_from(&current.name);
+            }
+        }
+    }
+
+    pub fn upsert(&mut self, mut entry: Entry, now: u64) {
+        entry.updated_at = now;
+        match self
+            .entries
+            .iter_mut()
+            .find(|existing| existing.id == entry.id)
+        {
+            Some(existing) => *existing = entry,
+            None => self.entries.push(entry),
+        }
+    }
+
+    pub fn move_to_trash(&mut self, id: EntryId, now: u64) -> Result<()> {
+        self.get_mut(id)?.deleted_at = Some(now);
+        Ok(())
+    }
+
+    pub fn restore_from_trash(&mut self, id: EntryId) -> Result<()> {
+        self.get_mut(id)?.deleted_at = None;
+        Ok(())
+    }
+
+    pub fn purge(&mut self, id: EntryId) -> Result<()> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.deleted_at.is_some())
+            .ok_or(Error::EntryNotFound)?;
+        self.entries.remove(index);
+        Ok(())
+    }
+
+    fn get_mut(&mut self, id: EntryId) -> Result<&mut Entry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or(Error::EntryNotFound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_survive_saving_and_hidden_values_are_not_searched() {
+        let mut data = VaultData::default();
+        let mut entry = Entry::new("Payments", 1).unwrap();
+        let login = serde_json::to_string(&entry).unwrap();
+        assert!(!login.contains("kind") && !login.contains("fields"));
+
+        entry.kind = EntryKind::OauthClient;
+        entry.fields = [
+            (FieldKind::Text, "client-42"),
+            (FieldKind::Hidden, "hush"),
+            (FieldKind::Block, "line one\nline two\n"),
+        ]
+        .map(|(kind, value)| Field {
+            label: "Label".into(),
+            kind,
+            value: value.into(),
+        })
+        .into();
+        data.upsert(entry, 1);
+
+        let json = serde_json::to_string(&data).unwrap();
+        assert!(json.contains(r#""kind":"oauth_client""#));
+        assert_eq!(serde_json::from_str::<VaultData>(&json).unwrap(), data);
+
+        assert_eq!(data.search("CLIENT-42", false).len(), 1);
+        assert_eq!(data.search("oauth", false).len(), 1);
+        assert!(data.search("hush", false).is_empty());
+        assert!(data.search("line one", false).is_empty());
+    }
+
+    #[test]
+    fn auto_lock_defaults_to_five_minutes_and_stays_in_range() {
+        let mut data: VaultData = serde_json::from_str(r#"{"entries":[]}"#).unwrap();
+        assert_eq!(data.auto_lock_minutes(), 5);
+        assert!(!data.allow_screenshots);
+        data.set_auto_lock_minutes(30);
+        let json = serde_json::to_string(&data).unwrap();
+        let mut data: VaultData = serde_json::from_str(&json).unwrap();
+        assert_eq!(data.auto_lock_minutes(), 30);
+        data.set_auto_lock_minutes(0);
+        assert_eq!(data.auto_lock_minutes(), 1);
+        data.set_auto_lock_minutes(u64::MAX);
+        assert_eq!(data.auto_lock_minutes(), 60);
+    }
+}

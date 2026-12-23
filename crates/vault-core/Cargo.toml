@@ -1,0 +1,32 @@
+[package]
+name = "vault-core"
+description = "Vault format, encryption, OTP, generator and import for PassLocker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+csv = "1.4"
+data-encoding = "2"
+getrandom = "0.4"
+hmac = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+percent-encoding = "2"
+rqrr = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+sha2 = "0.11"
+thiserror = "2"
+unicode-normalization = "0.1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+tempfile = "3"

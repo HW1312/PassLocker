@@ -1,0 +1,365 @@
+use std::{
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::{
+    Win32::{
+        Foundation::{ERROR_SUCCESS, GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LocalFree},
+        Graphics::Gdi::{
+            BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+        },
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetKernelObjectSecurity,
+        },
+        System::{
+            Com::CoTaskMemFree,
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
+            },
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+            RemoteDesktop::{
+                WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
+                WTSQuerySessionInformationW, WTSSessionInfoEx,
+            },
+            Threading::GetCurrentProcess,
+        },
+        UI::{
+            Shell::{
+                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, KF_FLAG_DEFAULT,
+                SHDefExtractIconW, SHGetKnownFolderPath,
+            },
+            WindowsAndMessaging::{
+                DestroyIcon, GetIconInfo, HICON, ICONINFO, SetWindowDisplayAffinity,
+                WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
+            },
+        },
+    },
+    core::{PCWSTR, PWSTR, Result, w},
+};
+
+const CF_UNICODETEXT: u32 = 13;
+
+pub fn protect_process() -> Result<()> {
+    let rules = w!("D:P(A;;0x101001;;;OW)(A;;GA;;;SY)");
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: Windows allocates `descriptor`; it is freed exactly once.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            rules,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )?;
+        let applied =
+            SetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, descriptor);
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        applied
+    }
+}
+
+pub fn set_capture_blocked(window: &impl HasWindowHandle, blocked: bool) -> Result<()> {
+    let handle = window
+        .window_handle()
+        .map_err(|_| windows::core::Error::from_thread())?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return Ok(());
+    };
+    let window = HWND(handle.hwnd.get() as *mut _);
+    // SAFETY: The handle belongs to the window, which is still open.
+    unsafe {
+        if !blocked {
+            return SetWindowDisplayAffinity(window, WDA_NONE);
+        }
+        SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)
+            .or_else(|_| SetWindowDisplayAffinity(window, WDA_MONITOR))
+    }
+}
+
+struct OpenedClipboard;
+
+impl OpenedClipboard {
+    fn open() -> Result<Self> {
+        let mut attempt = 0;
+        loop {
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Ok(Self),
+                Err(error) if attempt >= 10 => return Err(error),
+                Err(_) => {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    fn set(&self, format: u32, bytes: &[u8]) -> Result<()> {
+        // SAFETY: The block holds `bytes.len()` bytes and is freed unless Windows took it over.
+        unsafe {
+            let block: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+            let target = GlobalLock(block).cast::<u8>();
+            if target.is_null() {
+                let error = windows::core::Error::from_thread();
+                let _ = GlobalFree(Some(block));
+                return Err(error);
+            }
+            target.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            let _ = GlobalUnlock(block);
+            if let Err(error) = SetClipboardData(format, Some(HANDLE(block.0))) {
+                let _ = GlobalFree(Some(block));
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OpenedClipboard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardTicket(u32);
+
+pub fn copy_secret(text: &str) -> Result<ClipboardTicket> {
+    let mut utf16: Vec<u8> = text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let result = (|| {
+        let clipboard = OpenedClipboard::open()?;
+        unsafe { EmptyClipboard()? };
+        let no = 0u32.to_le_bytes();
+        for name in [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("CanIncludeInClipboardHistory"),
+            w!("CanUploadToCloudClipboard"),
+        ] {
+            clipboard.set(register_format(name)?, &no)?;
+        }
+        clipboard.set(CF_UNICODETEXT, &utf16)
+    })();
+    utf16.fill(0);
+    std::hint::black_box(&utf16);
+    result?;
+    Ok(ClipboardTicket(unsafe { GetClipboardSequenceNumber() }))
+}
+
+pub fn clear_clipboard(ticket: ClipboardTicket) {
+    if unsafe { GetClipboardSequenceNumber() } != ticket.0 {
+        return;
+    }
+    if let Ok(_clipboard) = OpenedClipboard::open() {
+        let _ = unsafe { EmptyClipboard() };
+    }
+}
+
+fn register_format(name: PCWSTR) -> Result<u32> {
+    match unsafe { RegisterClipboardFormatW(name) } {
+        0 => Err(windows::core::Error::from_thread()),
+        format => Ok(format),
+    }
+}
+
+pub fn session_is_locked() -> bool {
+    let mut buffer = PWSTR::null();
+    let mut length = 0u32;
+    // SAFETY: Size and level are checked before the union is read.
+    unsafe {
+        let queried = WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut length,
+        );
+        if queried.is_err() || buffer.is_null() {
+            return false;
+        }
+        let mut locked = false;
+        if length as usize >= size_of::<WTSINFOEXW>() {
+            let info = buffer.0.cast::<WTSINFOEXW>().read_unaligned();
+            locked = info.Level == 1
+                && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+        }
+        WTSFreeMemory(buffer.0.cast());
+        locked
+    }
+}
+
+fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+pub fn app_path(program: &str) -> Option<PathBuf> {
+    let key = wide(format!(
+        r"Software\Microsoft\Windows\CurrentVersion\App Paths\{program}"
+    ));
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .find_map(|root| {
+            let mut buffer = [0u16; 1024];
+            let mut bytes = size_of_val(&buffer) as u32;
+            // SAFETY: `bytes` states the real buffer size.
+            let status = unsafe {
+                RegGetValueW(
+                    root,
+                    PCWSTR(key.as_ptr()),
+                    PCWSTR::null(),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(buffer.as_mut_ptr().cast()),
+                    Some(&mut bytes),
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            let length = buffer.iter().position(|unit| *unit == 0)?;
+            let path = OsString::from_wide(&buffer[..length]);
+            let path = path.to_string_lossy();
+            Some(PathBuf::from(path.trim_matches('"')))
+        })
+}
+
+pub fn export_folders() -> Vec<PathBuf> {
+    [&FOLDERID_Downloads, &FOLDERID_Desktop, &FOLDERID_Documents]
+        .into_iter()
+        .filter_map(|id| unsafe {
+            let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+            let folder = PathBuf::from(OsString::from_wide(path.as_wide()));
+            CoTaskMemFree(Some(path.0.cast()));
+            Some(folder)
+        })
+        .collect()
+}
+
+pub fn program_icon(program: &Path, size: u32) -> Option<Vec<u8>> {
+    let file = wide(program);
+    let mut icon = HICON::default();
+    // SAFETY: All handles are released here and the buffer has the size in `header`.
+    unsafe {
+        let extracted = SHDefExtractIconW(PCWSTR(file.as_ptr()), 0, 0, Some(&mut icon), None, size);
+        if extracted.is_err() || icon.is_invalid() {
+            return None;
+        }
+        let mut info = ICONINFO::default();
+        let read = GetIconInfo(icon, &mut info);
+        let _ = DestroyIcon(icon);
+        read.ok()?;
+
+        let mut pixels = vec![0u8; (size * size * 4) as usize];
+        let mut header = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size as i32,
+                biHeight: -(size as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let screen = GetDC(None);
+        let lines = GetDIBits(
+            screen,
+            info.hbmColor,
+            0,
+            size,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut header,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(None, screen);
+        let _ = DeleteObject(info.hbmColor.into());
+        let _ = DeleteObject(info.hbmMask.into());
+        let visible = pixels.iter().skip(3).step_by(4).any(|alpha| *alpha != 0);
+        (lines == size as i32 && visible).then_some(pixels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::{
+        DataExchange::{GetClipboardData, IsClipboardFormatAvailable},
+        StationsAndDesktops::{CreateWindowStationW, SetProcessWindowStation},
+    };
+
+    use super::*;
+
+    fn clipboard_text() -> Option<String> {
+        let _clipboard = OpenedClipboard::open().unwrap();
+        unsafe {
+            let block = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+            let text = PCWSTR(GlobalLock(block).cast()).to_string().unwrap();
+            let _ = GlobalUnlock(block);
+            Some(text)
+        }
+    }
+
+    #[test]
+    fn other_programs_cannot_open_the_process_for_reading_or_writing() {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{
+                GetCurrentProcessId, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_CREATE_THREAD,
+                PROCESS_DUP_HANDLE, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE,
+            },
+        };
+        const WRITE_DAC: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0004_0000);
+        let can_open = |rights| unsafe {
+            OpenProcess(rights, false, GetCurrentProcessId())
+                .map(|handle| CloseHandle(handle).unwrap())
+                .is_ok()
+        };
+        let forbidden = [
+            PROCESS_VM_READ,
+            PROCESS_VM_WRITE,
+            PROCESS_CREATE_THREAD,
+            PROCESS_DUP_HANDLE,
+            WRITE_DAC,
+        ];
+        assert!(forbidden.into_iter().all(can_open));
+        protect_process().unwrap();
+        assert!(!forbidden.into_iter().any(can_open));
+        assert!(can_open(PROCESS_TERMINATE));
+    }
+
+    #[test]
+    fn copies_are_marked_private_and_cleared_only_if_still_ours() {
+        const FULL_ACCESS: u32 = 0x000F_037F;
+        unsafe {
+            let station = CreateWindowStationW(None, 0, FULL_ACCESS, None).unwrap();
+            SetProcessWindowStation(station).unwrap();
+        }
+
+        let first = copy_secret("Pässwörd \u{1f511}").unwrap();
+        assert_eq!(clipboard_text().as_deref(), Some("Pässwörd \u{1f511}"));
+        for name in [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("CanIncludeInClipboardHistory"),
+            w!("CanUploadToCloudClipboard"),
+        ] {
+            let format = register_format(name).unwrap();
+            assert!(unsafe { IsClipboardFormatAvailable(format) }.is_ok());
+        }
+
+        let second = copy_secret("something else").unwrap();
+        clear_clipboard(first);
+        assert_eq!(clipboard_text().as_deref(), Some("something else"));
+        clear_clipboard(second);
+        assert_eq!(clipboard_text(), None);
+    }
+}

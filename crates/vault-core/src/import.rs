@@ -1,0 +1,428 @@
+use std::collections::HashMap;
+
+use zeroize::Zeroize;
+
+use crate::{Entry, EntryId, Error, Result, Secret, Source, VaultData, otp::OtpAccount};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportStatus {
+    New,
+    Duplicate,
+    Conflict,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportItem {
+    pub entry: Entry,
+    pub status: ImportStatus,
+    pub same_as: Option<EntryId>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImportPreview {
+    pub items: Vec<ImportItem>,
+    pub empty_rows: usize,
+}
+
+impl ImportPreview {
+    pub fn count(&self, status: ImportStatus) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.status == status)
+            .count()
+    }
+
+    pub fn apply(self, data: &mut VaultData, source: Option<&Source>, now: u64) -> Result<usize> {
+        let mut added = 0;
+        for item in self.items {
+            let id = match item.same_as {
+                Some(id) => id,
+                None => {
+                    let id = item.entry.id;
+                    data.upsert(item.entry, now);
+                    added += 1;
+                    id
+                }
+            };
+            if let Some(source) = source {
+                data.add_source(id, source)?;
+            }
+        }
+        if let Some(source) = source {
+            data.rename_source(source);
+        }
+        Ok(added)
+    }
+}
+
+#[derive(Default)]
+struct Columns {
+    title: Option<usize>,
+    url: Option<usize>,
+    username: Option<usize>,
+    password: Option<usize>,
+    notes: Option<usize>,
+}
+
+impl Columns {
+    fn detect(headers: &csv::StringRecord) -> Result<Self> {
+        let mut columns = Self::default();
+        for (index, header) in headers.iter().enumerate() {
+            let slot = match header.trim().to_lowercase().as_str() {
+                "name" | "title" => &mut columns.title,
+                "url" | "website" | "login_uri" => &mut columns.url,
+                "username" | "login_username" => &mut columns.username,
+                "password" | "login_password" => &mut columns.password,
+                "note" | "notes" => &mut columns.notes,
+                _ => continue,
+            };
+            slot.get_or_insert(index);
+        }
+        if columns.password.is_none() || (columns.url.is_none() && columns.title.is_none()) {
+            return Err(Error::Import(
+                "This does not look like a password export (columns url, username and password are missing).",
+            ));
+        }
+        Ok(columns)
+    }
+}
+
+pub fn preview_csv(bytes: &[u8], existing: &VaultData, now: u64) -> Result<ImportPreview> {
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let mut reader = csv::ReaderBuilder::new().from_reader(text);
+    let unreadable = |_| Error::Import("The CSV file is damaged or not UTF-8 encoded.");
+    let columns = Columns::detect(reader.headers().map_err(unreadable)?)?;
+
+    let mut known: HashMap<(String, String), Vec<(Secret, EntryId)>> = HashMap::new();
+    for entry in existing.active().filter(|entry| !entry.is_secret()) {
+        known
+            .entry(account_key(entry))
+            .or_default()
+            .push((entry.password.clone(), entry.id));
+    }
+
+    let mut preview = ImportPreview::default();
+    for record in reader.records() {
+        let record = record.map_err(unreadable)?;
+        let field = |column: Option<usize>| column.and_then(|i| record.get(i)).unwrap_or("");
+        let (url, username) = (field(columns.url).trim(), field(columns.username).trim());
+        let password = field(columns.password);
+        if username.is_empty() && password.is_empty() {
+            preview.empty_rows += 1;
+            continue;
+        }
+
+        let title = match field(columns.title).trim() {
+            "" => site(url),
+            title => title.to_owned(),
+        };
+        let mut entry = Entry::new(title, now)?;
+        entry.url = url.to_owned();
+        entry.username = username.to_owned();
+        entry.password = Secret::new(password);
+        entry.notes = Secret::new(field(columns.notes));
+
+        let passwords = known.entry(account_key(&entry)).or_default();
+        let same_as = passwords
+            .iter()
+            .find(|(password, _)| *password == entry.password)
+            .map(|(_, id)| *id);
+        let status = if same_as.is_some() {
+            ImportStatus::Duplicate
+        } else if passwords.is_empty() {
+            ImportStatus::New
+        } else {
+            ImportStatus::Conflict
+        };
+        if status != ImportStatus::Duplicate {
+            passwords.push((entry.password.clone(), entry.id));
+        }
+        preview.items.push(ImportItem {
+            entry,
+            status,
+            same_as,
+        });
+    }
+    Ok(preview)
+}
+
+pub fn preview_csv_file(
+    path: &std::path::Path,
+    existing: &VaultData,
+    now: u64,
+) -> Result<ImportPreview> {
+    let mut bytes = std::fs::read(path)?;
+    let preview = preview_csv(&bytes, existing, now);
+    bytes.zeroize();
+    preview
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtpTarget {
+    Attach(EntryId),
+    New,
+    Duplicate,
+}
+
+pub fn match_otp(accounts: Vec<OtpAccount>, data: &VaultData) -> Vec<(OtpAccount, OtpTarget)> {
+    let mut known: Vec<_> = data
+        .active()
+        .filter_map(|entry| entry.otp.clone())
+        .collect();
+    let mut taken: Vec<EntryId> = Vec::new();
+    let mut matched = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        let target = if known.contains(&account.config) {
+            OtpTarget::Duplicate
+        } else {
+            let mut candidates = data.active().filter(|entry| {
+                !entry.is_secret()
+                    && entry.otp.is_none()
+                    && !taken.contains(&entry.id)
+                    && belongs_to(&account, entry)
+            });
+            match (candidates.next(), candidates.next()) {
+                (Some(only), None) => {
+                    taken.push(only.id);
+                    OtpTarget::Attach(only.id)
+                }
+                _ => OtpTarget::New,
+            }
+        };
+        known.push(account.config.clone());
+        matched.push((account, target));
+    }
+    matched
+}
+
+pub fn apply_otp(
+    matched: Vec<(OtpAccount, OtpTarget)>,
+    data: &mut VaultData,
+    now: u64,
+) -> Result<usize> {
+    let mut changed = 0;
+    for (account, target) in matched {
+        let mut entry = match target {
+            OtpTarget::Duplicate => continue,
+            OtpTarget::Attach(id) => data.get(id).ok_or(Error::EntryNotFound)?.clone(),
+            OtpTarget::New => {
+                let title = if account.issuer.is_empty() {
+                    &account.account
+                } else {
+                    &account.issuer
+                };
+                let mut entry = Entry::new(title.as_str(), now)?;
+                entry.username = account.account;
+                entry
+            }
+        };
+        entry.otp = Some(account.config);
+        data.upsert(entry, now);
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+fn belongs_to(account: &OtpAccount, entry: &Entry) -> bool {
+    let compact = |text: &str| -> String {
+        text.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect()
+    };
+    let issuer = compact(&account.issuer);
+    issuer.chars().count() >= 3
+        && entry.username.to_lowercase() == account.account.to_lowercase()
+        && (compact(&site(&entry.url)).contains(&issuer) || compact(&entry.title).contains(&issuer))
+}
+
+fn account_key(entry: &Entry) -> (String, String) {
+    let place = if entry.url.is_empty() {
+        entry.title.to_lowercase()
+    } else {
+        site(&entry.url)
+    };
+    (place, entry.username.to_lowercase())
+}
+
+pub fn site(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host
+        .rsplit_once('@')
+        .map_or(host, |(_, host)| host)
+        .to_lowercase();
+    host.strip_prefix("www.")
+        .map_or(host.clone(), str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHROME: &str = "name,url,username,password,note\n\
+        example.com,https://www.example.com/login,anna@example.com,\"pa\"\"ss,wort\",\n\
+        shop.test,https://shop.test/,anna,secret1,\"Line 1\nLine 2\"\n\
+        empty.test,https://empty.test/,,,\n";
+
+    fn statuses(preview: &ImportPreview) -> Vec<ImportStatus> {
+        preview.items.iter().map(|item| item.status).collect()
+    }
+
+    #[test]
+    fn reads_quoted_fields_and_multiline_notes() {
+        let preview = preview_csv(CHROME.as_bytes(), &VaultData::default(), 1).unwrap();
+        assert_eq!(preview.empty_rows, 1);
+        assert_eq!(statuses(&preview), [ImportStatus::New, ImportStatus::New]);
+        assert_eq!(preview.items[0].entry.password.expose(), "pa\"ss,wort");
+        assert_eq!(preview.items[1].entry.notes.expose(), "Line 1\nLine 2");
+    }
+
+    #[test]
+    fn second_browser_only_adds_what_is_new() {
+        let mut data = VaultData::default();
+        assert_eq!(
+            preview_csv(CHROME.as_bytes(), &data, 1)
+                .unwrap()
+                .apply(&mut data, None, 1)
+                .unwrap(),
+            2
+        );
+
+        let edge = "\u{feff}name,url,username,password,note\r\n\
+            Example,https://example.com/account?x=1,Anna@Example.com,\"pa\"\"ss,wort\",\r\n\
+            shop.test,https://shop.test/,anna,secret2,\r\n\
+            new.test,https://new.test/,anna,x,\r\n\
+            new.test,https://new.test/elsewhere,anna,x,\r\n";
+        let preview = preview_csv(edge.as_bytes(), &data, 2).unwrap();
+        assert_eq!(
+            statuses(&preview),
+            [
+                ImportStatus::Duplicate,
+                ImportStatus::Conflict,
+                ImportStatus::New,
+                ImportStatus::Duplicate
+            ]
+        );
+        assert_eq!(preview.apply(&mut data, None, 2).unwrap(), 2);
+        assert_eq!(data.active().count(), 4);
+    }
+
+    #[test]
+    fn sources_group_entries_by_browser_profile() {
+        let source = |browser: &str, name: &str| Source {
+            browser: browser.into(),
+            profile: "Default".into(),
+            name: name.into(),
+        };
+        let import = |data: &mut VaultData, csv: &str, source: &Source| {
+            let preview = preview_csv(csv.as_bytes(), data, 1).unwrap();
+            preview.apply(data, Some(source), 1).unwrap()
+        };
+        let mut data = VaultData::default();
+        let (chrome, brave) = (source("Chrome", "Personal"), source("Brave", "Work"));
+        assert_eq!(import(&mut data, CHROME, &chrome), 2);
+        let csv = "url,username,password\nhttps://shop.test/,anna,secret1\n\
+            https://shop.test/x,anna,secret1\nhttps://new.test/,anna,x\n";
+        assert_eq!(import(&mut data, csv, &brave), 1);
+        assert_eq!(data.sources(), [(brave.clone(), 2), (chrome.clone(), 2)]);
+        let shared = data.search("shop.test", false)[0];
+        assert!(shared.is_from(&chrome) && shared.is_from(&brave));
+        assert_eq!(shared.sources.len(), 2);
+
+        let renamed = source("Chrome", "Home");
+        assert_eq!(import(&mut data, CHROME, &renamed), 0);
+        assert_eq!(data.sources(), [(brave, 2), (renamed, 2)]);
+    }
+
+    #[test]
+    fn password_case_and_spaces_are_preserved() {
+        let csv = "url,username,password\nhttps://a.test,u, Aa \nhttps://a.test,u, aa \n";
+        let preview = preview_csv(csv.as_bytes(), &VaultData::default(), 1).unwrap();
+        assert_eq!(preview.items[0].entry.password.expose(), " Aa ");
+        assert_eq!(
+            statuses(&preview),
+            [ImportStatus::New, ImportStatus::Conflict]
+        );
+    }
+
+    #[test]
+    fn foreign_or_broken_files_are_rejected_as_a_whole() {
+        let empty = VaultData::default();
+        assert!(preview_csv(b"date,amount\n2026,5\n", &empty, 1).is_err());
+        assert!(preview_csv(b"", &empty, 1).is_err());
+        assert!(preview_csv(b"url,username,password\na,b,c\na,b\n", &empty, 1).is_err());
+        assert!(preview_csv(b"url,username,password\na,b,\xff\n", &empty, 1).is_err());
+    }
+
+    #[test]
+    fn otp_accounts_attach_only_when_unambiguous() {
+        let mut data = VaultData::default();
+        let csv = "name,url,username,password\n\
+            github.com,https://github.com/login,anna,x\n\
+            Mail,https://mail.test/,anna,x\n\
+            Mail,https://mail.test/old,anna,y\n";
+        preview_csv(csv.as_bytes(), &data, 1)
+            .unwrap()
+            .apply(&mut data, None, 1)
+            .unwrap();
+        let account = |issuer: &str, account: &str, secret: &str| OtpAccount {
+            issuer: issuer.into(),
+            account: account.into(),
+            config: crate::otp::OtpConfig::from_base32(secret).unwrap(),
+        };
+        let accounts = vec![
+            account("GitHub", "Anna", "AAAAAAAAAAAAAAAA"),
+            account("GitHub", "anna", "BBBBBBBBBBBBBBBB"),
+            account("Mail", "anna", "CCCCCCCCCCCCCCCC"),
+            account("GitHub", "bert", "AAAAAAAAAAAAAAAA"),
+        ];
+        let matched = match_otp(accounts.clone(), &data);
+        let targets: Vec<_> = matched.iter().map(|(_, target)| *target).collect();
+        assert!(matches!(
+            targets[..],
+            [
+                OtpTarget::Attach(_),
+                OtpTarget::New,
+                OtpTarget::New,
+                OtpTarget::Duplicate
+            ]
+        ));
+        assert_eq!(apply_otp(matched, &mut data, 2).unwrap(), 3);
+        assert_eq!(data.active().count(), 5);
+        assert_eq!(data.search("github.com", false)[0].password.expose(), "x");
+        assert_eq!(
+            apply_otp(match_otp(accounts, &data), &mut data, 3).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn secrets_are_never_mixed_up_with_logins() {
+        let mut data = VaultData::default();
+        let mut key = Entry::new("example.com", 1).unwrap();
+        key.kind = crate::EntryKind::ApiKey;
+        key.url = "https://example.com".into();
+        key.username = "anna@example.com".into();
+        data.upsert(key, 1);
+        let preview = preview_csv(CHROME.as_bytes(), &data, 2).unwrap();
+        assert_eq!(preview.count(ImportStatus::New), 2);
+        let account = OtpAccount {
+            issuer: "Example".into(),
+            account: "anna@example.com".into(),
+            config: crate::otp::parse("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP")
+                .unwrap()
+                .accounts
+                .remove(0)
+                .config,
+        };
+        assert_eq!(match_otp(vec![account], &data)[0].1, OtpTarget::New);
+    }
+
+    #[test]
+    fn site_ignores_path_and_www_but_not_subdomain_or_port() {
+        assert_eq!(site("https://www.Example.com/a?b#c"), "example.com");
+        assert_eq!(site("http://user@localhost:8080/x"), "localhost:8080");
+        assert_ne!(site("https://a.example.com"), site("https://b.example.com"));
+    }
+}

@@ -1,0 +1,119 @@
+# PassLocker
+
+A password manager for Windows that works completely offline. No account, no
+server, no telemetry. Written in Rust, with a user interface built on
+[GPUI](https://gpui.rs).
+
+> **Not independently audited.** PassLocker uses well-established crypto
+> libraries (RustCrypto), but nobody independent has reviewed how they are put
+> together. If that matters to you, use Bitwarden or KeePassXC.
+
+## Features
+
+- Passwords with email/username, website, note, and a trash
+- Authenticator with all one-time codes (TOTP) in one place, from a secret, an
+  `otpauth://` link or a QR image, including exports from Google Authenticator
+- Secrets for developers: API keys, tokens, OAuth clients, SSH keys, `.env`
+  files, database and server logins, recovery codes, plus your own fields
+- Generator for passwords and passphrases
+- Import from Chrome, Edge and Brave: PassLocker lists all browser profiles,
+  opens the one you pick and imports the export as soon as it is saved.
+  Duplicates are detected, and entries are grouped by profile
+- Website icons without a download: they come from the local icon stores of
+  Chrome, Edge and Brave
+- Recovery key and the last 10 backups, all encrypted
+
+Not included yet: autofill, a mobile app, sync, automatic updates.
+
+## Installing
+
+Releases contain a zip file with `passlocker.exe` and `install.ps1`. Unpack it
+and run:
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File install.ps1
+```
+
+This installs PassLocker to `C:\Program Files\PassLocker` and adds it to the
+start menu. `install.ps1 -Uninstall` removes it again. Both ask for admin
+rights: that way, malware without admin rights cannot replace the app with a
+fake. Your vault is never touched.
+
+Every release is built by GitHub Actions from the public source code. You can
+check that yourself with the [GitHub CLI](https://cli.github.com):
+
+```powershell
+gh attestation verify <zip file> --repo HW1312/PassLocker
+```
+
+## Building
+
+You need Rust (the version is set in `rust-toolchain.toml`) and the Visual
+Studio C++ build tools.
+
+```powershell
+cargo test --workspace
+cargo build --release -p passlocker
+.\target\release\passlocker.exe
+```
+
+`scripts\install.ps1` installs your own release build in the same way.
+
+To try things out with a separate vault: `passlocker.exe --data-dir C:\path`.
+
+The `ui-driver` feature makes the app remote-controllable and is only meant for
+UI tests. Never enable it in a build you actually use.
+
+## What PassLocker protects against
+
+- **Someone has your vault file** (theft, cloud backup, old drive): everything
+  is encrypted, including websites and usernames. Each guess costs 256 MiB of
+  memory. How well that holds up depends on your master password.
+- **Someone modifies the file:** this is detected and the file does not open.
+- **Crash or power loss while saving:** the previous state stays valid.
+- **Unattended PC:** locks after 5 minutes without input (adjustable from 1 to
+  60) and together with Windows.
+- **Simple stealers:** other programs without admin rights cannot read
+  PassLocker's memory, and the window does not show up in screenshots or screen
+  sharing (can be turned off in the settings). Once installed, the program sits in a folder only admins can change.
+- **Clipboard:** copied secrets stay out of the Windows history (Win+V) and are
+  cleared after 30 seconds.
+
+## What it does not protect against
+
+- **Targeted malware on your PC.** It can record the master password while you
+  type it, read the clipboard or show you a fake window. With admin rights it
+  can also get at the memory.
+- **Traces in memory.** Keys and secrets are wiped, but text in input fields and
+  on the screen is not reliably removed.
+- **Older copies.** Putting back an old vault file is not detected. Old backups
+  can still be opened with the password used at the time.
+- **Losing both the master password and the recovery key.** Your data is gone
+  then, there is no back door.
+- **Phishing.** Without autofill, only you check whether a website is genuine.
+
+Keeping passwords and OTP codes in the same vault is convenient, but it almost
+turns two factors back into one. Better keep the OTP for your email account
+somewhere else.
+
+## Why the browser export is necessary
+
+Chrome, Edge and Brave encrypt their passwords so that only the browser itself
+can read them. PassLocker does not work around that, because this is exactly
+what password stealers do. It only reads the names of the profiles. The export
+is an unencrypted file; PassLocker deletes it after the import. On an SSD the
+content may still be recoverable for a while.
+
+## Files
+
+The vault is stored in `%APPDATA%\PassLocker\vault.plk`, with backups next to it
+in `backups`. The format is described in [docs/FORMAT.md](docs/FORMAT.md).
+
+## Security issues
+
+Please do not open a public issue, see [SECURITY.md](SECURITY.md).
+
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE). Third-party components are listed in
+[THIRD-PARTY.md](THIRD-PARTY.md).

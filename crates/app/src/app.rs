@@ -1,0 +1,593 @@
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme, Disableable, Icon, Selectable, Sizable, TitleBar, WindowExt,
+        button::{Button, ButtonVariants},
+        h_flex,
+        input::InputState,
+        notification::Notification,
+        v_flex,
+    },
+    prelude::*,
+    *,
+};
+use vault_core::{EntryId, Source, StoreState, Vault, VaultStore, import::site};
+
+use crate::{
+    browsers::{self, Browser, ExportWatch},
+    entries::Editor,
+    favicons::{self, Icons},
+    gate::{BackupPicker, NewPassword, Setup, ShowRecoveryKey, Unlock, on_enter},
+    generator_page::GeneratorState,
+    import_page::ImportState,
+    platform::{self, ClipboardTicket},
+    settings_page::SettingsState,
+    widgets::text_input,
+};
+
+actions!(passlocker, [LockNow, FocusSearch, NewEntry, CloseModal]);
+
+const SECONDS_PER_MINUTE: u64 = if cfg!(feature = "ui-driver") { 3 } else { 60 };
+pub const NAVIGATION_WIDTH: Pixels = px(184.);
+const CLEAR_CLIPBOARD_AFTER: Duration = Duration::from_secs(30);
+
+pub enum Screen {
+    Fatal(String),
+    Setup(Setup),
+    Unlock(Unlock),
+    BackupPicker(BackupPicker),
+    NewPassword(NewPassword),
+    ShowRecoveryKey(ShowRecoveryKey),
+    Main(Box<Main>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Passwords,
+    Authenticator,
+    Secrets,
+    Trash,
+    Generator,
+    Import,
+    Settings,
+}
+
+pub struct Main {
+    pub vault: Vault,
+    pub section: Section,
+    pub source: Option<Source>,
+    pub search: Entity<InputState>,
+    pub list_scroll: UniformListScrollHandle,
+    pub selected: Option<EntryId>,
+    pub revealed: Option<(EntryId, usize)>,
+    pub editor: Option<Editor>,
+    pub generator: GeneratorState,
+    pub import: ImportState,
+    pub settings: SettingsState,
+    pub icons: Icons,
+    icon_hosts: HashSet<String>,
+    _search: [Subscription; 2],
+}
+
+pub struct PassLocker {
+    pub store: Option<VaultStore>,
+    pub screen: Screen,
+    pub notice: Option<String>,
+    pub browsers: Vec<Browser>,
+    pub export_watch: Option<ExportWatch>,
+    pub leftover: Option<PathBuf>,
+    capture_blocked: bool,
+    last_activity: Instant,
+    clipboard: Option<(ClipboardTicket, Instant)>,
+    pub focus: FocusHandle,
+    _ticker: Task<()>,
+}
+
+impl PassLocker {
+    pub fn new(
+        directory: Option<PathBuf>,
+        notice: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let opened = directory
+            .ok_or_else(|| "No folder for the vault is known.".to_owned())
+            .and_then(|directory| VaultStore::open(directory).map_err(|error| error.to_string()));
+        let (store, screen) = match opened {
+            Ok(store) => (Some(store), None),
+            Err(message) => (None, Some(Screen::Fatal(message))),
+        };
+
+        let ticker = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this
+                    .update_in(cx, |this, window, cx| this.tick(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        cx.on_release(|this, cx| this.before_exit(cx)).detach();
+        cx.on_app_quit(|this, cx| {
+            this.before_exit(cx);
+            async {}
+        })
+        .detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |this, cx| this.before_exit(cx)).ok();
+            true
+        });
+
+        let mut this = Self {
+            store,
+            screen: Screen::Fatal(String::new()),
+            notice,
+            browsers: browsers::detect(),
+            export_watch: None,
+            leftover: None,
+            capture_blocked: true,
+            last_activity: Instant::now(),
+            clipboard: None,
+            focus: cx.focus_handle(),
+            _ticker: ticker,
+        };
+        match screen {
+            Some(screen) => this.screen = screen,
+            None => this.show_gate(window, cx),
+        }
+        this
+    }
+
+    pub fn show_gate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = &self.store else { return };
+        self.screen = match store.state() {
+            Ok(StoreState::Empty) => Screen::Setup(Setup::new(window, cx)),
+            Ok(StoreState::Present) => Screen::Unlock(Unlock::new(self.notice.take(), window, cx)),
+            Ok(StoreState::BackupsOnly) => Screen::BackupPicker(BackupPicker::new(
+                store,
+                "The vault file is missing, but there are still backups.",
+            )),
+            Err(error) => Screen::Fatal(error.to_string()),
+        };
+        cx.notify();
+    }
+
+    pub fn open_main(&mut self, vault: Vault, window: &mut Window, cx: &mut Context<Self>) {
+        let search = text_input("Search", "", window, cx);
+        let search_changed = cx.observe(&search, |_, _, cx| cx.notify());
+        let search_enter = on_enter(&search, window, cx, Self::open_first_hit);
+        self.screen = Screen::Main(Box::new(Main {
+            vault,
+            section: if self.export_watch.is_some() || self.leftover.is_some() {
+                Section::Import
+            } else {
+                Section::Passwords
+            },
+            source: None,
+            selected: None,
+            revealed: None,
+            editor: None,
+            generator: GeneratorState::new(window, cx),
+            import: ImportState::default(),
+            settings: SettingsState::new(window, cx),
+            search,
+            list_scroll: UniformListScrollHandle::new(),
+            icons: Icons::new(),
+            icon_hosts: HashSet::new(),
+            _search: [search_changed, search_enter],
+        }));
+        self.sync_capture(window, cx);
+        self.load_icons(cx);
+        #[cfg(feature = "ui-driver")]
+        self.load_test_import(window, cx);
+        self.last_activity = Instant::now();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn main(&mut self) -> Option<&mut Main> {
+        match &mut self.screen {
+            Screen::Main(main) => Some(main),
+            _ => None,
+        }
+    }
+
+    pub fn commit<T>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Vault) -> vault_core::Result<T>,
+    ) -> Option<T> {
+        let (Some(store), Screen::Main(main)) = (&mut self.store, &mut self.screen) else {
+            return None;
+        };
+        let result = main.vault.commit(store, change);
+        self.sync_capture(window, cx);
+        self.load_icons(cx);
+        cx.notify();
+        result
+            .map_err(|error| {
+                window.push_notification(
+                    Notification::error(error.to_string()).title("Not saved"),
+                    cx,
+                );
+            })
+            .ok()
+    }
+
+    pub fn copy(&mut self, what: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match platform::copy_secret(text) {
+            Ok(ticket) => {
+                self.clipboard = Some((ticket, Instant::now() + CLEAR_CLIPBOARD_AFTER));
+                window.push_notification(
+                    Notification::success(format!(
+                        "{what} copied. It will be cleared in 30 seconds."
+                    )),
+                    cx,
+                );
+            }
+            Err(error) => window.push_notification(
+                Notification::error(format!("Copying failed: {}", error.message())),
+                cx,
+            ),
+        }
+    }
+
+    pub fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.screen, Screen::Main(_)) {
+            return;
+        }
+        self.autosave(cx);
+        self.clear_clipboard();
+        window.close_all_dialogs(cx);
+        window.clear_notifications(cx);
+        if let Some(main) = self.main() {
+            for (_, icon) in main.icons.drain() {
+                cx.drop_image(icon, Some(window));
+            }
+        }
+        self.show_gate(window, cx);
+        self.sync_capture(window, cx);
+    }
+
+    fn sync_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let blocked = !self
+            .main()
+            .is_some_and(|main| main.vault.data.allow_screenshots);
+        if blocked == self.capture_blocked {
+            return;
+        }
+        match platform::set_capture_blocked(&*window, blocked) {
+            Ok(()) => self.capture_blocked = blocked,
+            Err(error) => window.push_notification(
+                Notification::error(format!(
+                    "The screenshot setting could not be applied: {}",
+                    error.message()
+                )),
+                cx,
+            ),
+        }
+    }
+
+    fn load_icons(&mut self, cx: &mut Context<Self>) {
+        let databases: Vec<PathBuf> = self
+            .browsers
+            .iter()
+            .flat_map(|browser| browser.favicons.iter().cloned())
+            .collect();
+        let Some(main) = self.main() else { return };
+        let new: HashSet<String> = main
+            .vault
+            .data
+            .active()
+            .chain(main.vault.data.trashed())
+            .map(|entry| site(&entry.url))
+            .filter(|host| !host.is_empty() && !main.icon_hosts.contains(host))
+            .collect();
+        if new.is_empty() || databases.is_empty() {
+            return;
+        }
+        main.icon_hosts.extend(new.iter().cloned());
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move { favicons::load(&databases, &new) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(main) = this.main() {
+                    main.icons.extend(found);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn autosave(&mut self, cx: &mut App) {
+        let (Some(store), Screen::Main(main)) = (&mut self.store, &mut self.screen) else {
+            return;
+        };
+        let Some(entry) = main.editor.take().and_then(|editor| editor.rescue(cx)) else {
+            return;
+        };
+        let title = entry.title.clone();
+        let saved = main.vault.commit(store, |vault| {
+            vault.data.upsert(entry, vault_core::unix_now());
+            Ok(())
+        });
+        self.notice = Some(match saved {
+            Ok(()) => format!("Unsaved changes to “{title}” were saved when locking."),
+            Err(error) => format!("Unsaved changes to “{title}” were lost: {error}"),
+        });
+    }
+
+    fn before_exit(&mut self, cx: &mut App) {
+        self.autosave(cx);
+        self.clear_clipboard();
+    }
+
+    fn clear_clipboard(&mut self) {
+        if let Some((ticket, _)) = self.clipboard.take() {
+            platform::clear_clipboard(ticket);
+        }
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.clipboard.is_some_and(|(_, due)| now >= due) {
+            self.clear_clipboard();
+        }
+        let Screen::Main(main) = &self.screen else {
+            return;
+        };
+        let lock_after =
+            Duration::from_secs(main.vault.data.auto_lock_minutes() * SECONDS_PER_MINUTE);
+        if now.duration_since(self.last_activity) >= lock_after || platform::session_is_locked() {
+            self.lock(window, cx);
+        } else {
+            if main.shows_otp() {
+                cx.notify();
+            }
+            self.poll_export(window, cx);
+        }
+    }
+
+    pub fn go_to(
+        &mut self,
+        section: Section,
+        source: Option<Source>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_editor(window, cx, move |this, window, cx| {
+            if let Some(main) = this.main() {
+                main.section = section;
+                main.source = source.clone();
+                main.selected = None;
+                main.revealed = None;
+                main.search
+                    .update(cx, |search, cx| search.set_value("", window, cx));
+                cx.notify();
+            }
+        });
+    }
+
+    fn navigation(&self, main: &Main, cx: &mut Context<Self>) -> impl IntoElement {
+        let trashed = main.vault.data.trashed().count();
+        let item = |id: &'static str, icon: IconName, label: String, section: Section| {
+            Button::new(id)
+                .ghost()
+                .w_full()
+                .accessibility_label(label.clone())
+                .child(nav_content(icon, label))
+                .selected(main.section == section && main.source.is_none())
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.go_to(section, None, window, cx)),
+                )
+        };
+        let sources = main.vault.data.sources();
+        let grouped = !sources.is_empty();
+        let sources = sources.into_iter().map(|(source, count)| {
+            let label = format!("{} – {}", source.browser, source.name);
+            let active = main
+                .source
+                .as_ref()
+                .is_some_and(|s| s.is_same_profile(&source));
+            Button::new(SharedString::from(format!(
+                "source-{}-{}",
+                source.browser, source.profile
+            )))
+            .ghost()
+            .w_full()
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .pl_4()
+                    .child(browsers::icon(&self.browsers, &source.browser, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(source.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(count.to_string()),
+                    ),
+            )
+            .selected(main.section == Section::Passwords && active)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.go_to(Section::Passwords, Some(source.clone()), window, cx)
+            }))
+        });
+        let sources = v_flex()
+            .id("sources")
+            .w_full()
+            .gap_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .children(sources);
+        v_flex()
+            .w(NAVIGATION_WIDTH)
+            .h_full()
+            .flex_none()
+            .p_2()
+            .gap_1()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .child(item(
+                "nav-passwords",
+                IconName::KeyRound,
+                "Passwords".into(),
+                Section::Passwords,
+            ))
+            .when(grouped, |nav| nav.child(sources))
+            .child(item(
+                "nav-authenticator",
+                IconName::ShieldCheck,
+                "Authenticator".into(),
+                Section::Authenticator,
+            ))
+            .child(item(
+                "nav-secrets",
+                IconName::Braces,
+                "Secrets".into(),
+                Section::Secrets,
+            ))
+            .child(item(
+                "nav-generator",
+                IconName::Dices,
+                "Generator".into(),
+                Section::Generator,
+            ))
+            .child(item(
+                "nav-import",
+                IconName::Download,
+                "Import".into(),
+                Section::Import,
+            ))
+            .child(item(
+                "nav-trash",
+                IconName::Trash,
+                if trashed == 0 {
+                    "Trash".into()
+                } else {
+                    format!("Trash ({trashed})")
+                },
+                Section::Trash,
+            ))
+            .child(div().flex_1())
+            .child(item(
+                "nav-settings",
+                IconName::Settings,
+                "Settings".into(),
+                Section::Settings,
+            ))
+            .child(
+                Button::new("lock")
+                    .ghost()
+                    .w_full()
+                    .accessibility_label("Lock")
+                    .child(nav_content(IconName::Lock, "Lock".into()))
+                    .tooltip("Ctrl+L")
+                    .on_click(cx.listener(|this, _, window, cx| this.lock(window, cx))),
+            )
+    }
+}
+
+impl Render for PassLocker {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.screen {
+            Screen::Main(main) => {
+                let page = match main.section {
+                    Section::Authenticator => {
+                        self.authenticator_page(main, window, cx).into_any_element()
+                    }
+                    Section::Passwords | Section::Secrets | Section::Trash => {
+                        self.entries_page(main, window, cx).into_any_element()
+                    }
+                    Section::Generator => self.generator_page(main, cx).into_any_element(),
+                    Section::Import => self.import_page(main, cx).into_any_element(),
+                    Section::Settings => self.settings_page(main, cx).into_any_element(),
+                };
+                h_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(self.navigation(main, cx))
+                    .child(div().flex_1().min_w_0().h_full().child(page))
+                    .children(self.modal(main, window, cx))
+                    .into_any_element()
+            }
+            _ => self.gate(cx).into_any_element(),
+        };
+        v_flex()
+            .id("passlocker")
+            .key_context("PassLocker")
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, _, _, _| this.last_activity = Instant::now()))
+            .capture_any_mouse_down(
+                cx.listener(|this, _, _, _| this.last_activity = Instant::now()),
+            )
+            .on_mouse_move(cx.listener(|this, _, _, _| this.last_activity = Instant::now()))
+            .on_scroll(cx.listener(|this, _, _, _| this.last_activity = Instant::now()))
+            .on_action(cx.listener(|this, _: &LockNow, window, cx| this.lock(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseModal, window, cx| this.close_modal(window, cx)))
+            .on_action(cx.listener(|this, _: &NewEntry, window, cx| this.new_entry(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if let Some(main) = this.main()
+                    && matches!(
+                        main.section,
+                        Section::Passwords
+                            | Section::Authenticator
+                            | Section::Secrets
+                            | Section::Trash
+                    )
+                {
+                    main.search
+                        .update(cx, |search, cx| search.focus(window, cx));
+                }
+            }))
+            .child(TitleBar::new().child(div().text_sm().child("PassLocker")))
+            .child(content)
+    }
+}
+
+fn nav_content(icon: IconName, label: String) -> Div {
+    h_flex()
+        .w_full()
+        .gap_2()
+        .child(Icon::new(icon).size_4())
+        .child(label)
+}
+
+pub fn submit_button(id: &'static str, label: &'static str, busy: bool) -> Button {
+    Button::new(id)
+        .primary()
+        .large()
+        .w_full()
+        .label(label)
+        .loading(busy)
+        .disabled(busy)
+}

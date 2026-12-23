@@ -1,0 +1,1488 @@
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
+        button::{Button, ButtonVariant, ButtonVariants},
+        h_flex,
+        input::{Input, InputState, Textarea, TextareaState},
+        notification::Notification,
+        progress::ProgressCircle,
+        scroll::ScrollableElement,
+        v_flex,
+    },
+    prelude::*,
+    *,
+};
+use vault_core::{
+    Entry, EntryId, EntryKind, FieldKind, Secret, Source,
+    import::site,
+    otp::{self, OtpAccount, OtpConfig},
+    unix_now,
+};
+
+use crate::{
+    app::{Main, NAVIGATION_WIDTH, PassLocker, Screen, Section},
+    browsers,
+    secrets::{FieldEditor, edit_fields, kind_tile, line_count, read_fields},
+    widgets::{
+        card, choice, empty_state, heading, hint, labeled, letter_tile, read_secret, row,
+        text_input,
+    },
+};
+
+pub const PAGE_PADDING: Pixels = px(24.);
+pub const CARD_GAP: Pixels = px(12.);
+const CARD_HEIGHT: Pixels = px(130.);
+const HIDDEN: &str = "••••••••••••";
+
+pub fn columns(window: &Window, narrowest: Pixels) -> (usize, Pixels) {
+    let available = window.viewport_size().width - NAVIGATION_WIDTH - PAGE_PADDING * 2.;
+    let count = ((available + CARD_GAP) / (narrowest + CARD_GAP))
+        .floor()
+        .clamp(1., 5.);
+    let width = (available - CARD_GAP * (count - 1.)) / count;
+    (count as usize, width.floor())
+}
+
+fn username(entry: &Entry) -> Option<Secret> {
+    Some(Secret::new(entry.username.as_str()))
+}
+
+fn password(entry: &Entry) -> Option<Secret> {
+    Some(entry.password.clone())
+}
+
+fn field_value(index: usize) -> impl Fn(&Entry) -> Option<Secret> {
+    move |entry| entry.fields.get(index).map(|field| field.value.clone())
+}
+
+type Read = Box<dyn Fn(&Entry) -> Option<Secret>>;
+
+fn in_sentence(label: &str) -> String {
+    let mut letters = label.chars();
+    match (letters.next(), letters.next()) {
+        (Some(first), Some(second)) if !second.is_uppercase() => {
+            first.to_lowercase().chain(label.chars().skip(1)).collect()
+        }
+        _ => label.to_owned(),
+    }
+}
+
+fn is_password(entry: &Entry) -> bool {
+    !entry.is_secret() && !entry.is_code_only()
+}
+
+fn section_of(entry: &Entry) -> Section {
+    if entry.is_secret() {
+        Section::Secrets
+    } else if entry.is_code_only() {
+        Section::Authenticator
+    } else {
+        Section::Passwords
+    }
+}
+
+pub struct Editor {
+    original: Entry,
+    is_new: bool,
+    kind: EntryKind,
+    for_code: bool,
+    title: Entity<InputState>,
+    url: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    otp_text: Entity<InputState>,
+    notes: Entity<TextareaState>,
+    otp: Option<OtpConfig>,
+    pub fields: Vec<FieldEditor>,
+    sources: Vec<Source>,
+}
+
+impl Editor {
+    fn new(
+        entry: Entry,
+        is_new: bool,
+        for_code: bool,
+        window: &mut Window,
+        cx: &mut Context<PassLocker>,
+    ) -> Self {
+        let masked =
+            |placeholder: &'static str, value: &Secret, window: &mut Window, cx: &mut App| {
+                let value = SharedString::from(value.expose().to_owned());
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .masked(true)
+                        .placeholder(placeholder)
+                        .default_value(value)
+                })
+            };
+        let example = if entry.is_secret() {
+            "e.g. Stripe live"
+        } else {
+            "e.g. GitHub"
+        };
+        let title = text_input(example, &entry.title, window, cx);
+        title.update(cx, |input, cx| input.focus(window, cx));
+        let notes = SharedString::from(entry.notes.expose().to_owned());
+        Self {
+            title,
+            url: text_input("https://…", &entry.url, window, cx),
+            username: text_input("name@example.com", &entry.username, window, cx),
+            password: masked("", &entry.password, window, cx),
+            otp_text: masked("Secret or otpauth:// link", &Secret::default(), window, cx),
+            notes: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 10)
+                    .default_value(notes)
+            }),
+            otp: entry.otp.clone(),
+            fields: edit_fields(entry.kind, entry.fields.clone(), window, cx),
+            sources: entry.sources.clone(),
+            kind: entry.kind,
+            original: entry,
+            is_new,
+            for_code,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        if !self.is_new {
+            "Edit"
+        } else if self.kind != EntryKind::Login {
+            "New secret"
+        } else if self.for_code {
+            "Add code"
+        } else {
+            "New password"
+        }
+    }
+
+    pub fn kind(&self) -> EntryKind {
+        self.kind
+    }
+
+    pub fn set_kind(&mut self, kind: EntryKind) {
+        self.kind = kind;
+        if self.is_new {
+            self.original.kind = kind;
+        }
+    }
+
+    fn collect_without_otp_text(&self, cx: &App) -> Entry {
+        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let mut entry = self.original.clone();
+        entry.title = text(&self.title);
+        entry.url = text(&self.url);
+        entry.username = text(&self.username);
+        entry.password = read_secret(&self.password, cx);
+        entry.notes = Secret::new(self.notes.read(cx).value().as_ref());
+        entry.otp = self.otp.clone();
+        entry.kind = self.kind;
+        entry.fields = read_fields(&self.fields, cx);
+        entry.sources.clone_from(&self.sources);
+        entry
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.collect_without_otp_text(cx) != self.original
+            || !read_secret(&self.otp_text, cx).is_empty()
+    }
+
+    fn collect(&self, cx: &App) -> Result<Entry, String> {
+        let mut entry = self.collect_without_otp_text(cx);
+        let otp_text = read_secret(&self.otp_text, cx);
+        if entry.otp.is_none() && !otp_text.expose().trim().is_empty() {
+            let account = single_otp(otp::parse(otp_text.expose()))?;
+            entry.otp = Some(account.config);
+            if entry.title.is_empty() && entry.url.is_empty() {
+                entry.title = account.issuer;
+            }
+            if entry.username.is_empty() {
+                entry.username = account.account;
+            }
+        }
+        if self.for_code && entry.otp.is_none() {
+            return Err("Enter a secret or choose a QR image.".into());
+        }
+        if entry.is_secret() && entry.fields.is_empty() {
+            return Err("Fill in at least one of the fields.".into());
+        }
+        if entry.title.is_empty() {
+            entry.title = site(&entry.url);
+        }
+        if entry.title.is_empty() {
+            return Err(if self.for_code {
+                "Enter a name."
+            } else {
+                "Enter a name or a website."
+            }
+            .into());
+        }
+        Ok(entry)
+    }
+
+    pub fn rescue(self, cx: &App) -> Option<Entry> {
+        if !self.is_dirty(cx) {
+            return None;
+        }
+        let mut entry = self
+            .collect(cx)
+            .unwrap_or_else(|_| self.collect_without_otp_text(cx));
+        if entry.title.is_empty() {
+            entry.title = "Untitled".into();
+        }
+        Some(entry)
+    }
+}
+
+fn single_otp(import: vault_core::Result<otp::OtpImport>) -> Result<OtpAccount, String> {
+    let import = import.map_err(|error| error.to_string())?;
+    match import.accounts.as_slice() {
+        [account] => Ok(account.clone()),
+        [] => Err("This does not contain a supported OTP account.".into()),
+        _ => Err("This contains several accounts. Use the “Import” page for that.".into()),
+    }
+}
+
+impl Main {
+    pub fn visible(&self, cx: &App) -> Vec<&Entry> {
+        let query = self.search.read(cx).value();
+        let mut entries = self
+            .vault
+            .data
+            .search(&query, self.section == Section::Trash);
+        if let Some(source) = &self.source {
+            entries.retain(|entry| entry.is_from(source));
+        } else if self.section == Section::Passwords {
+            entries.retain(|entry| is_password(entry));
+        } else if self.section == Section::Secrets {
+            entries.retain(|entry| entry.is_secret());
+        } else if self.section == Section::Authenticator {
+            entries.retain(|entry| entry.otp.is_some());
+        }
+        entries
+    }
+
+    pub fn shows_otp(&self) -> bool {
+        match (&self.editor, self.selected, self.section) {
+            (None, None, Section::Authenticator) => true,
+            (None, Some(id), _) => self
+                .vault
+                .data
+                .get(id)
+                .is_some_and(|entry| entry.otp.is_some()),
+            _ => false,
+        }
+    }
+}
+
+impl PassLocker {
+    pub fn new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_editor(window, cx, |this, window, cx| {
+            let Ok(mut entry) = Entry::new("", unix_now()) else {
+                return;
+            };
+            let Some(main) = this.main() else { return };
+            let for_code = main.section == Section::Authenticator;
+            let for_secret = main.section == Section::Secrets;
+            if for_secret {
+                entry.kind = EntryKind::ApiKey;
+            }
+            entry.sources.extend(main.source.clone());
+            let editor = Editor::new(entry, true, for_code, window, cx);
+            if let Some(main) = this.main() {
+                if !for_code && !for_secret {
+                    main.section = Section::Passwords;
+                }
+                main.selected = None;
+                main.editor = Some(editor);
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn open_first_hit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(main) = self.main() else { return };
+        if main.search.read(cx).value().is_empty() {
+            return;
+        }
+        if let Some(first) = main.visible(cx).first().map(|entry| entry.id) {
+            self.open_entry(first, cx);
+        }
+    }
+
+    pub fn open_entry(&mut self, id: EntryId, cx: &mut Context<Self>) {
+        if let Some(main) = self.main() {
+            main.selected = Some(id);
+            main.revealed = None;
+            cx.notify();
+        }
+    }
+
+    pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_editor(window, cx, |this, window, cx| {
+            if let Some(main) = this.main() {
+                main.selected = None;
+                main.revealed = None;
+            }
+            window.focus(&this.focus, cx);
+            cx.notify();
+        });
+    }
+
+    fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .main()
+            .and_then(|main| main.vault.data.get(main.selected?).cloned())
+        else {
+            return;
+        };
+        let editor = Editor::new(entry, false, false, window, cx);
+        if let Some(main) = self.main() {
+            main.editor = Some(editor);
+            cx.notify();
+        }
+    }
+
+    pub fn leave_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(main) = self.main() else { return };
+        if !main
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.is_dirty(cx))
+        {
+            main.editor = None;
+            then(self, window, cx);
+            return;
+        }
+        let this = cx.weak_entity();
+        let then = std::rc::Rc::new(then);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, then) = (this.clone(), then.clone());
+            alert
+                .confirm()
+                .title("Discard changes?")
+                .description("Your changes have not been saved yet.")
+                .ok_text("Discard")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Keep editing")
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if let Some(main) = this.main() {
+                            main.editor = None;
+                        }
+                        then(this, window, cx);
+                        cx.notify();
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
+    fn save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.main().and_then(|main| main.editor.as_ref()) else {
+            return;
+        };
+        let entry = match editor.collect(cx) {
+            Ok(entry) => entry,
+            Err(message) => {
+                window.push_notification(Notification::error(message), cx);
+                return;
+            }
+        };
+        let (id, section) = (entry.id, section_of(&entry));
+        let sources = entry.sources.clone();
+        let saved = self.commit(window, cx, |vault| {
+            vault.data.upsert(entry, unix_now());
+            Ok(())
+        });
+        if saved.is_some() {
+            window.clear_notifications(cx);
+        }
+        if saved.is_some()
+            && let Some(main) = self.main()
+        {
+            let is_new = main.editor.take().is_some_and(|editor| editor.is_new);
+            main.selected = (!is_new).then_some(id);
+            main.revealed = None;
+            if main
+                .source
+                .as_ref()
+                .is_some_and(|shown| !sources.iter().any(|source| source.is_same_profile(shown)))
+            {
+                main.source = None;
+            }
+            if main.source.is_none() && main.section != Section::Authenticator {
+                main.section = section;
+            }
+        }
+    }
+
+    fn pick_editor_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open QR code".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let read = cx
+                .background_spawn(async move {
+                    let bytes = std::fs::read(paths.first().ok_or("No file selected.")?)
+                        .map_err(|error| error.to_string())?;
+                    let mut imports =
+                        otp::parse_qr_image(&bytes).map_err(|error| error.to_string())?;
+                    if imports.len() != 1 {
+                        return Err("The image contains more than one QR code.".to_owned());
+                    }
+                    single_otp(Ok(imports.remove(0)))
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                match read {
+                    Ok(account) => {
+                        if let Some(editor) = this.main().and_then(|main| main.editor.as_mut()) {
+                            editor.otp = Some(account.config);
+                            for (input, value) in [
+                                (&editor.title, account.issuer),
+                                (&editor.username, account.account),
+                            ] {
+                                input.update(cx, |input, cx| {
+                                    if input.value().is_empty() {
+                                        input.set_value(value, window, cx);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    Err(message) => window.push_notification(Notification::error(message), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn trash_entry(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .commit(window, cx, |vault| vault.data.move_to_trash(id, unix_now()))
+            .is_some()
+        {
+            if let Some(main) = self.main() {
+                main.selected = None;
+                if main.visible(cx).is_empty() {
+                    main.source = None;
+                }
+            }
+            window.push_notification(Notification::info("Moved to trash."), cx);
+        }
+    }
+
+    fn restore_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.main().and_then(|main| main.selected) else {
+            return;
+        };
+        if self
+            .commit(window, cx, |vault| vault.data.restore_from_trash(id))
+            .is_some()
+            && let Some(main) = self.main()
+        {
+            main.section = main
+                .vault
+                .data
+                .get(id)
+                .map_or(Section::Passwords, section_of);
+        }
+    }
+
+    fn purge_entry(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self
+            .main()
+            .and_then(|main| Some(main.vault.data.get(id)?.title.clone()))
+        else {
+            return;
+        };
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .confirm()
+                .title("Delete permanently?")
+                .description(format!(
+                    "After that, “{title}” can only be recovered from a backup."
+                ))
+                .ok_text("Delete permanently")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.commit(window, cx, |vault| vault.data.purge(id));
+                        if let Some(main) = this.main() {
+                            main.selected = None;
+                        }
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
+    fn copy_field(
+        &mut self,
+        id: EntryId,
+        what: &str,
+        read: impl Fn(&Entry) -> Option<Secret>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = self
+            .main()
+            .and_then(|main| main.vault.data.get(id).and_then(read));
+        if let Some(value) = value {
+            self.copy(what, value.expose(), window, cx);
+        }
+    }
+
+    pub fn entry_icon(&self, main: &Main, entry: &Entry, cx: &App) -> AnyElement {
+        match main.icons.get(&site(&entry.url)) {
+            Some(icon) => h_flex()
+                .size_8()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(gpui_kit::white())
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(img(icon.clone()).size_5())
+                .into_any_element(),
+            None if entry.is_secret() => kind_tile(entry.kind, cx).into_any_element(),
+            None => letter_tile(&entry.title, cx).into_any_element(),
+        }
+    }
+
+    pub fn entries_page(
+        &self,
+        main: &Main,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let in_trash = main.section == Section::Trash;
+        let in_secrets = main.section == Section::Secrets;
+        if in_secrets && !main.vault.data.active().any(Entry::is_secret) {
+            return self.no_secrets(cx).into_any_element();
+        }
+        if main.section == Section::Passwords
+            && main.source.is_none()
+            && !main.vault.data.active().any(is_password)
+        {
+            return self.no_passwords(cx).into_any_element();
+        }
+        if in_trash && main.vault.data.trashed().next().is_none() {
+            return empty_state(
+                IconName::Trash,
+                "Trash",
+                "Deleted passwords and codes stay here until you delete them permanently.",
+                cx,
+            )
+            .into_any_element();
+        }
+
+        let ids: Vec<EntryId> = main.visible(cx).iter().map(|entry| entry.id).collect();
+        let title = match &main.source {
+            _ if in_trash => "Trash".to_owned(),
+            _ if in_secrets => "Secrets".to_owned(),
+            Some(source) => format!("{} – {}", source.browser, source.name),
+            None => "Passwords".to_owned(),
+        };
+        let header = row()
+            .w_full()
+            .gap_3()
+            .px(PAGE_PADDING)
+            .pt(PAGE_PADDING)
+            .pb_4()
+            .child(heading(title).min_w_0().truncate())
+            .child(hint(ids.len().to_string(), cx).flex_1())
+            .child(
+                div().w(px(260.)).flex_none().child(
+                    Input::new(&main.search)
+                        .id("search")
+                        .aria_label("Search")
+                        .prefix(IconName::Search)
+                        .cleanable(true),
+                ),
+            )
+            .when(!in_trash, |header| {
+                header.child(
+                    Button::new("new-entry")
+                        .primary()
+                        .icon(IconName::Plus)
+                        .label(if in_secrets {
+                            "Add secret"
+                        } else {
+                            "Add password"
+                        })
+                        .tooltip("Ctrl+N")
+                        .on_click(cx.listener(|this, _, window, cx| this.new_entry(window, cx))),
+                )
+            });
+
+        let (columns, width) = columns(window, px(190.));
+        let nothing_found = ids.is_empty();
+        let rows: Vec<Vec<EntryId>> = ids.chunks(columns).map(<[_]>::to_vec).collect();
+        let grid = uniform_list(
+            "entry-grid",
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let Screen::Main(main) = &this.screen else {
+                    return Vec::new();
+                };
+                rows.get(range)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|ids| {
+                        h_flex()
+                            .w_full()
+                            .h(CARD_HEIGHT + CARD_GAP)
+                            .items_start()
+                            .px(PAGE_PADDING)
+                            .gap(CARD_GAP)
+                            .children(ids.iter().filter_map(|id| {
+                                let entry = main.vault.data.get(*id)?;
+                                Some(this.entry_card(main, entry, width, cx))
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&main.list_scroll)
+        .size_full();
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(div().flex_1().min_h_0().w_full().child(if nothing_found {
+                hint("Nothing found.", cx)
+                    .px(PAGE_PADDING)
+                    .into_any_element()
+            } else {
+                grid.into_any_element()
+            }))
+            .into_any_element()
+    }
+
+    fn entry_card(
+        &self,
+        main: &Main,
+        entry: &Entry,
+        width: Pixels,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = entry.id;
+        let key = String::from(id);
+        let theme = cx.theme();
+        let revealed = |field| main.revealed == Some((id, field));
+        let action = |name: &str, icon: IconName, verb: &str, label: &str| {
+            Button::new(SharedString::from(format!("{name}-{label}-{key}")))
+                .ghost()
+                .small()
+                .icon(icon)
+                .accessibility_label(format!("{verb} {label}: {}", entry.title))
+                .tooltip(format!("{verb} {}", in_sentence(label)))
+        };
+        let line = |value: AnyElement, actions: Vec<Button>| {
+            h_flex()
+                .w_full()
+                .h_7()
+                .gap_1()
+                .child(div().flex_1().min_w_0().truncate().text_sm().child(value))
+                .children(actions)
+        };
+
+        let copy = |label: String, read: Read| {
+            action("card-copy", IconName::Copy, "Copy", &label).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.copy_field(id, &label, &read, window, cx);
+                },
+            ))
+        };
+        let plain = |value: &str| div().truncate().child(value.to_owned()).into_any_element();
+        let hidden = |label: &str, value: &Secret, field: usize, read: Read| {
+            let shown = if revealed(field) {
+                div()
+                    .truncate()
+                    .font_family("Consolas")
+                    .child(value.expose().to_owned())
+            } else {
+                div().child(HIDDEN)
+            };
+            let (icon, verb) = if revealed(field) {
+                (IconName::EyeOff, "Hide")
+            } else {
+                (IconName::Eye, "Show")
+            };
+            line(
+                shown.into_any_element(),
+                vec![
+                    action("card-reveal", icon, verb, label).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_revealed(id, field, cx);
+                        },
+                    )),
+                    copy(label.to_owned(), read),
+                ],
+            )
+        };
+        let note = |text: &str| line(hint(text.to_owned(), cx).into_any_element(), vec![]);
+
+        let (first, second) = if entry.is_secret() {
+            let text = entry
+                .fields
+                .iter()
+                .position(|field| field.kind == FieldKind::Text);
+            let secret = entry
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.kind != FieldKind::Text);
+            let first = match (text, secret) {
+                (Some(index), _) => {
+                    let field = &entry.fields[index];
+                    line(
+                        plain(field.value.expose()),
+                        vec![copy(field.label.clone(), Box::new(field_value(index)))],
+                    )
+                }
+                (None, Some((_, field))) => note(&field.label),
+                (None, None) => note(""),
+            };
+            let second = match secret {
+                Some((index, field)) if field.kind == FieldKind::Block => line(
+                    hint(line_count(&field.value), cx).into_any_element(),
+                    vec![copy(field.label.clone(), Box::new(field_value(index)))],
+                ),
+                Some((index, field)) => hidden(
+                    &field.label,
+                    &field.value,
+                    index,
+                    Box::new(field_value(index)),
+                ),
+                None => note(""),
+            };
+            (first, second)
+        } else {
+            let first = if entry.username.is_empty() {
+                note("No username")
+            } else {
+                line(
+                    plain(&entry.username),
+                    vec![copy("Username".to_owned(), Box::new(username))],
+                )
+            };
+            let second = if !entry.password.is_empty() {
+                hidden("Password", &entry.password, 0, Box::new(password))
+            } else if entry.otp.is_some() {
+                note("One-time code")
+            } else {
+                note("No password")
+            };
+            (first, second)
+        };
+        let in_trash = entry.deleted_at.is_some();
+        let delete = Button::new(SharedString::from(format!("card-delete-{key}")))
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Trash).text_color(theme.muted_foreground))
+            .accessibility_label(format!("Delete {}", entry.title))
+            .tooltip(if in_trash {
+                "Delete permanently"
+            } else {
+                "Move to trash"
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                if in_trash {
+                    this.purge_entry(id, window, cx);
+                } else {
+                    this.trash_entry(id, window, cx);
+                }
+            }));
+        let subtitle = if entry.is_secret() {
+            entry.kind.label().to_owned()
+        } else {
+            site(&entry.url)
+        };
+        v_flex()
+            .id(SharedString::from(format!("entry-{key}")))
+            .role(Role::Button)
+            .aria_label(entry.title.clone())
+            .tab_index(0)
+            .w(width)
+            .h(CARD_HEIGHT)
+            .flex_none()
+            .p_3()
+            .gap_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.group_box)
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme.primary).bg(theme.list_hover))
+            .focus_visible(|style| style.border_color(theme.ring))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h_10()
+                    .flex_none()
+                    .gap_3()
+                    .child(self.entry_icon(main, entry, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .font_semibold()
+                                    .child(entry.title.clone()),
+                            )
+                            .when(!subtitle.is_empty() && subtitle != entry.title, |names| {
+                                names.child(hint(subtitle, cx).text_xs().w_full().truncate())
+                            }),
+                    )
+                    .child(delete),
+            )
+            .child(first)
+            .child(second)
+            .on_click(cx.listener(move |this, _, _, cx| this.open_entry(id, cx)))
+    }
+
+    fn toggle_revealed(&mut self, id: EntryId, field: usize, cx: &mut Context<Self>) {
+        if let Some(main) = self.main() {
+            let value = (id, field);
+            main.revealed = (main.revealed != Some(value)).then_some(value);
+            cx.notify();
+        }
+    }
+
+    pub fn modal(
+        &self,
+        main: &Main,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (name, content, footer) = if let Some(editor) = &main.editor {
+            let save = div()
+                .flex_none()
+                .px_6()
+                .py_4()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Button::new("save")
+                        .primary()
+                        .w_full()
+                        .label("Save")
+                        .on_click(cx.listener(|this, _, window, cx| this.save_editor(window, cx))),
+                );
+            (
+                SharedString::from(editor.name()),
+                self.editor(editor, cx).into_any_element(),
+                Some(save),
+            )
+        } else {
+            let entry = main.vault.data.get(main.selected?)?;
+            (
+                entry.title.clone().into(),
+                v_flex()
+                    .w_full()
+                    .gap_4()
+                    .px_6()
+                    .pt_3()
+                    .pb_6()
+                    .child(self.detail_title(main, entry, cx).mr_7())
+                    .child(self.detail(main, entry, cx))
+                    .into_any_element(),
+                None,
+            )
+        };
+        let close = div()
+            .absolute()
+            .top_3()
+            .right_3()
+            .rounded_md()
+            .bg(cx.theme().background)
+            .child(
+                Button::new("close-modal")
+                    .ghost()
+                    .icon(IconName::Close)
+                    .accessibility_label("Close")
+                    .tooltip("Esc")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            );
+        Some(
+            h_flex()
+                .id("modal")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::black().opacity(0.55))
+                .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
+                .child(
+                    v_flex()
+                        .id("modal-panel")
+                        .role(Role::Dialog)
+                        .aria_label(name)
+                        .relative()
+                        .w(px(580.))
+                        .max_h(window.viewport_size().height - px(90.))
+                        .overflow_hidden()
+                        .occlude()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("modal-content")
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(content),
+                        )
+                        .children(footer)
+                        .child(close),
+                ),
+        )
+    }
+
+    fn detail_title(&self, main: &Main, entry: &Entry, cx: &mut Context<Self>) -> Div {
+        let id = entry.id;
+        let actions =
+            if entry.deleted_at.is_some() {
+                row()
+                    .child(
+                        Button::new("restore")
+                            .outline()
+                            .icon(IconName::Undo2)
+                            .label("Restore")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.restore_selected(window, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        Button::new("purge")
+                            .danger()
+                            .icon(IconName::Trash)
+                            .label("Delete permanently")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.purge_entry(id, window, cx)
+                            })),
+                    )
+            } else {
+                row()
+                    .child(
+                        Button::new("edit")
+                            .outline()
+                            .icon(IconName::Pencil)
+                            .label("Edit")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.edit_selected(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("trash")
+                            .ghost()
+                            .icon(IconName::Trash)
+                            .accessibility_label("Move to trash")
+                            .tooltip("Move to trash")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.trash_entry(id, window, cx)
+                            })),
+                    )
+            };
+        row()
+            .gap_3()
+            .child(self.entry_icon(main, entry, cx))
+            .child(heading(entry.title.clone()).min_w_0().flex_1().truncate())
+            .child(actions.flex_none())
+    }
+
+    fn detail(&self, main: &Main, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement {
+        let entry_id = entry.id;
+        let revealed = main.revealed == Some((entry_id, 0));
+        let copy = |id: &'static str, what: &'static str, read: fn(&Entry) -> Option<Secret>| {
+            Button::new(id)
+                .ghost()
+                .icon(IconName::Copy)
+                .accessibility_label(format!("Copy {what}"))
+                .tooltip(format!("Copy {what}"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.copy_field(entry_id, what, read, window, cx)
+                }))
+        };
+        let field = |label: SharedString, value: AnyElement, actions: Vec<AnyElement>| {
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .child(hint(label, cx))
+                        .child(value),
+                )
+                .child(row().gap_1().flex_none().children(actions))
+        };
+        let text = |value: &str| {
+            div()
+                .w_full()
+                .truncate()
+                .child(value.to_owned())
+                .into_any_element()
+        };
+
+        let mut fields = card(cx);
+        if !entry.username.is_empty() {
+            fields = fields.child(field(
+                "Username".into(),
+                text(&entry.username),
+                vec![copy("copy-username", "Username", username).into_any_element()],
+            ));
+        }
+        if !entry.password.is_empty() {
+            let shown = if revealed {
+                div()
+                    .w_full()
+                    .font_family("Consolas")
+                    .child(entry.password.expose().to_owned())
+                    .into_any_element()
+            } else {
+                text(HIDDEN)
+            };
+            let toggle = Button::new("reveal")
+                .ghost()
+                .icon(if revealed {
+                    IconName::EyeOff
+                } else {
+                    IconName::Eye
+                })
+                .accessibility_label(if revealed {
+                    "Hide password"
+                } else {
+                    "Show password"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_revealed(entry_id, 0, cx)));
+            fields = fields.child(field(
+                "Password".into(),
+                shown,
+                vec![
+                    toggle.into_any_element(),
+                    copy("copy-password", "Password", password).into_any_element(),
+                ],
+            ));
+        }
+        for (index, item) in entry.fields.iter().enumerate() {
+            let label = item.label.clone();
+            let copy = Button::new(("copy-field", index))
+                .ghost()
+                .icon(IconName::Copy)
+                .accessibility_label(format!("Copy {label}"))
+                .tooltip(format!("Copy {}", in_sentence(&label)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.copy_field(entry_id, &label, field_value(index), window, cx)
+                }))
+                .into_any_element();
+            let shown = main.revealed == Some((entry_id, index));
+            let value = match item.kind {
+                FieldKind::Text => div()
+                    .w_full()
+                    .child(item.value.expose().to_owned())
+                    .into_any_element(),
+                _ if shown => div()
+                    .w_full()
+                    .font_family("Consolas")
+                    .child(item.value.expose().to_owned())
+                    .into_any_element(),
+                FieldKind::Block => text(&format!("{HIDDEN}  {}", line_count(&item.value))),
+                FieldKind::Hidden => text(HIDDEN),
+            };
+            let toggle =
+                (item.kind != FieldKind::Text).then(|| {
+                    let (icon, verb) = if shown {
+                        (IconName::EyeOff, "Hide")
+                    } else {
+                        (IconName::Eye, "Show")
+                    };
+                    Button::new(("reveal-field", index))
+                        .ghost()
+                        .icon(icon)
+                        .accessibility_label(format!("{verb} {}", item.label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_revealed(entry_id, index, cx)
+                        }))
+                        .into_any_element()
+                });
+            fields = fields.child(field(
+                item.label.clone().into(),
+                value,
+                toggle.into_iter().chain([copy]).collect(),
+            ));
+        }
+        if let Some(config) = &entry.otp {
+            let now = unix_now();
+            let left = config.seconds_left(now);
+            let code = config.code_at(now).map_or_else(
+                |error| error.to_string(),
+                |code| {
+                    let (head, tail) = code.expose().split_at(code.expose().len() / 2);
+                    format!("{head} {tail}")
+                },
+            );
+            fields = fields.child(field(
+                "One-time code".into(),
+                div()
+                    .text_2xl()
+                    .font_family("Consolas")
+                    .text_color(cx.theme().link)
+                    .child(code)
+                    .into_any_element(),
+                vec![
+                    ProgressCircle::new("otp-left")
+                        .value(left as f32 / config.period.max(1) as f32 * 100.)
+                        .accessibility_label("Time left")
+                        .into_any_element(),
+                    div()
+                        .w(px(34.))
+                        .text_sm()
+                        .child(format!("{left} s"))
+                        .into_any_element(),
+                    copy("copy-otp", "One-time code", |entry| {
+                        entry.otp.as_ref()?.code_at(unix_now()).ok()
+                    })
+                    .into_any_element(),
+                ],
+            ));
+        }
+        if !entry.url.is_empty() {
+            let target = web_link(&entry.url);
+            fields = fields.child(field(
+                "Website".into(),
+                text(&entry.url),
+                vec![
+                    Button::new("open-url")
+                        .ghost()
+                        .icon(IconName::ExternalLink)
+                        .accessibility_label("Open website")
+                        .tooltip("Open in browser")
+                        .disabled(target.is_none())
+                        .on_click(move |_, _, cx| {
+                            if let Some(target) = &target {
+                                cx.open_url(target);
+                            }
+                        })
+                        .into_any_element(),
+                ],
+            ));
+        }
+        if !entry.notes.is_empty() {
+            fields = fields.child(field(
+                "Note".into(),
+                div()
+                    .w_full()
+                    .child(entry.notes.expose().to_owned())
+                    .into_any_element(),
+                vec![],
+            ));
+        }
+
+        if !entry.sources.is_empty() {
+            let sources = entry.sources.iter().map(|source| {
+                row()
+                    .w_full()
+                    .child(browsers::icon(&self.browsers, &source.browser, cx))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{} – {}", source.browser, source.name)),
+                    )
+            });
+            fields = fields.child(field(
+                "Browser profile".into(),
+                v_flex().w_full().children(sources).into_any_element(),
+                vec![],
+            ));
+        }
+
+        fields
+    }
+
+    fn profile_choice(
+        &self,
+        editor: &Editor,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let Screen::Main(main) = &self.screen else {
+            return None;
+        };
+        let mut profiles: Vec<Source> = Vec::new();
+        let used = main
+            .vault
+            .data
+            .sources()
+            .into_iter()
+            .map(|(source, _)| source);
+        let installed = self
+            .browsers
+            .iter()
+            .flat_map(|browser| browser.profiles.clone());
+        for profile in used.chain(editor.sources.clone()).chain(installed) {
+            if !profiles.iter().any(|known| known.is_same_profile(&profile)) {
+                profiles.push(profile);
+            }
+        }
+        if profiles.is_empty() {
+            return None;
+        }
+        let buttons: Vec<AnyElement> = profiles
+            .into_iter()
+            .map(|profile| {
+                let selected = editor
+                    .sources
+                    .iter()
+                    .any(|source| source.is_same_profile(&profile));
+                let label = format!("{} – {}", profile.browser, profile.name);
+                let button = Button::new(SharedString::from(format!(
+                    "profile-{}-{}",
+                    profile.browser, profile.profile
+                )))
+                .accessibility_label(label.clone())
+                .tooltip(label)
+                .child(
+                    row()
+                        .child(browsers::icon(&self.browsers, &profile.browser, cx))
+                        .child(div().max_w(px(180.)).truncate().child(profile.name.clone())),
+                );
+                choice(button, selected, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(editor) = this.main().and_then(|main| main.editor.as_mut()) else {
+                            return;
+                        };
+                        if selected {
+                            editor
+                                .sources
+                                .retain(|source| !source.is_same_profile(&profile));
+                        } else {
+                            editor.sources.push(profile.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(hint("Browser profile", cx))
+                .child(h_flex().w_full().flex_wrap().gap_2().children(buttons))
+                .child(
+                    hint(
+                        "Only sorts it here in PassLocker, nothing is saved in the browser.",
+                        cx,
+                    )
+                    .text_xs(),
+                ),
+        )
+    }
+
+    fn editor(&self, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
+        let otp = if editor.otp.is_some() {
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .child(hint("One-time code (OTP)", cx))
+                        .child("Set up"),
+                )
+                .child(
+                    Button::new("remove-otp")
+                        .outline()
+                        .label("Remove")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(editor) = this.main().and_then(|main| main.editor.as_mut())
+                            {
+                                editor.otp = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+        } else {
+            row()
+                .w_full()
+                .items_end()
+                .child(
+                    labeled(
+                        "One-time code (OTP)",
+                        Input::new(&editor.otp_text).id("edit-otp").mask_toggle(),
+                        cx,
+                    )
+                    .flex_1(),
+                )
+                .child(
+                    Button::new("otp-qr")
+                        .outline()
+                        .icon(IconName::QrCode)
+                        .label("QR image …")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.pick_editor_qr(window, cx)),
+                        ),
+                )
+        };
+        let is_secret = editor.kind != EntryKind::Login;
+        let is_login = !is_secret && !editor.for_code;
+        let password = row()
+            .w_full()
+            .items_end()
+            .child(
+                labeled(
+                    "Password",
+                    Input::new(&editor.password)
+                        .id("edit-password")
+                        .mask_toggle(),
+                    cx,
+                )
+                .flex_1(),
+            )
+            .child(
+                Button::new("generate")
+                    .outline()
+                    .icon(IconName::Dices)
+                    .label("Generate")
+                    .tooltip("Uses the settings from the “Generator” page")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let Some(main) = this.main() else { return };
+                        let generated = main.generator.generate();
+                        let Some(editor) = &main.editor else { return };
+                        match generated {
+                            Ok(secret) => editor.password.update(cx, |input, cx| {
+                                input.set_value(secret.expose().to_owned(), window, cx);
+                            }),
+                            Err(error) => {
+                                window.push_notification(Notification::error(error.to_string()), cx)
+                            }
+                        }
+                    })),
+            );
+        v_flex()
+            .w_full()
+            .gap_4()
+            .p_6()
+            .when(is_secret, |form| form.child(self.kind_choice(editor, cx)))
+            .child(labeled(
+                "Name",
+                Input::new(&editor.title).id("edit-title"),
+                cx,
+            ))
+            .when(!editor.for_code, |form| {
+                form.child(labeled(
+                    if is_secret {
+                        "Website (optional)"
+                    } else {
+                        "Website"
+                    },
+                    Input::new(&editor.url).id("edit-url"),
+                    cx,
+                ))
+            })
+            .when(is_secret, |form| form.child(self.field_inputs(editor, cx)))
+            .when(!is_secret, |form| {
+                form.child(labeled(
+                    "Email or username",
+                    Input::new(&editor.username).id("edit-username"),
+                    cx,
+                ))
+                .children(is_login.then_some(password))
+                .child(otp)
+            })
+            .children(is_login.then(|| self.profile_choice(editor, cx)).flatten())
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(hint("Note", cx))
+                    .child(Textarea::new(&editor.notes).aria_label("Note")),
+            )
+    }
+}
+
+pub fn centered(content: Div) -> Div {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .child(content)
+}
+
+pub fn page(id: &'static str) -> impl ParentElement + IntoElement {
+    div().id(id).size_full().overflow_y_scrollbar()
+}
+
+fn web_link(url: &str) -> Option<String> {
+    let lower = url.to_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(url.to_owned())
+    } else if !url.contains(':') && !url.contains('\\') && url.contains('.') {
+        Some(format!("https://{url}"))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_link;
+
+    #[test]
+    fn only_web_addresses_can_be_opened() {
+        assert_eq!(
+            web_link("https://a.test/x").as_deref(),
+            Some("https://a.test/x")
+        );
+        assert_eq!(
+            web_link("a.test/login").as_deref(),
+            Some("https://a.test/login")
+        );
+        for blocked in [
+            "file:///C:/x.exe",
+            "C:\\x.exe",
+            "\\\\server\\x.exe",
+            "ms-settings:about",
+            "javascript:1",
+            "note",
+        ] {
+            assert_eq!(web_link(blocked), None, "{blocked}");
+        }
+    }
+}
