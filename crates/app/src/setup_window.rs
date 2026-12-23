@@ -363,40 +363,19 @@ impl Drop for SetupWindow {
     }
 }
 
-fn logo(busy: bool, cx: &App) -> AnyElement {
-    let glow = rgb(0x7DAEFF);
-    let tile = h_flex()
+fn logo() -> Div {
+    h_flex()
         .size_16()
         .items_center()
         .justify_center()
         .rounded_2xl()
         .bg(rgb(0x1A2238))
-        .child(Icon::empty().path(LOGO).size_8().text_color(glow));
-    if !busy || cx.reduce_motion() {
-        return tile.into_any_element();
-    }
-    tile.with_animation(
-        "logo",
-        Animation::new(Duration::from_millis(1800))
-            .repeat()
-            .with_easing(pulsating_between(0., 1.)),
-        move |tile, strength| {
-            tile.shadow(vec![BoxShadow {
-                color: Hsla::from(glow).opacity(0.1 + 0.4 * strength),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(16. + 24. * strength),
-                spread_radius: px(1. + 3. * strength),
-                inset: false,
-            }])
-        },
-    )
-    .into_any_element()
+        .child(Icon::empty().path(LOGO).size_8().text_color(rgb(0x7DAEFF)))
 }
 
 impl Render for SetupWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, text) = self.texts();
-        let busy = matches!(self.stage, Stage::Working { .. });
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -422,7 +401,7 @@ impl Render for SetupWindow {
                     .p_8()
                     .gap_6()
                     .items_center()
-                    .child(logo(busy, cx))
+                    .child(logo())
                     .child(
                         v_flex()
                             .w_full()
