@@ -30,12 +30,15 @@ jobs:
       matrix:
         include:
           - name: lint
+            cache: lint-fast
             run: |
               cargo fmt --all --check
               cargo clippy --workspace --all-targets --locked --config 'profile.dev.package."*".opt-level=0' -- -D warnings
           - name: test
+            cache: test-fast
             run: cargo test --workspace --locked --config 'profile.dev.package."*".opt-level=0'
           - name: build
+            cache: build
             run: cargo build --release --locked -p passlocker
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,7 +46,7 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.name }}
+          key: ${{ matrix.cache }}
           cache-on-failure: true
       - run: ${{ matrix.run }}
       - if: matrix.name == 'build' && github.event_name == 'push'
