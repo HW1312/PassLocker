@@ -1,11 +1,20 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use hmac::{Hmac, KeyInit, Mac};
+use image::{
+    GrayImage,
+    imageops::{FilterType, resize},
+};
 use percent_encoding::percent_decode_str;
+use rxing::{BarcodeFormat, DecodeHints, helpers::detect_multiple_in_luma_with_hints};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use zeroize::Zeroizing;
 
 use crate::{Error, Result, Secret};
+
+const SMALLER_TRIES: [u32; 3] = [2400, 1600, 1000];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -149,15 +158,9 @@ pub fn parse_qr_image(bytes: &[u8]) -> Result<Vec<OtpImport>> {
     reader.limits(limits);
     let picture = reader
         .decode()
-        .map_err(|_| Error::Otp("The image cannot be opened."))?
+        .map_err(|_| Error::Otp("This is not a JPG, PNG, WebP or BMP image."))?
         .to_luma8();
-    let mut prepared = rqrr::PreparedImage::prepare(picture);
-    let contents: Vec<Zeroizing<String>> = prepared
-        .detect_grids()
-        .iter()
-        .filter_map(|grid| grid.decode().ok())
-        .map(|(_, text)| Zeroizing::new(text))
-        .collect();
+    let contents = read_qr_codes(&picture);
     if contents.is_empty() {
         return Err(Error::Otp("There is no readable QR code in the image."));
     }
@@ -170,6 +173,42 @@ pub fn parse_qr_image(bytes: &[u8]) -> Result<Vec<OtpImport>> {
         return Err(Error::Otp("The QR code does not contain an OTP account."));
     }
     Ok(imports)
+}
+
+fn read_qr_codes(picture: &GrayImage) -> Vec<Zeroizing<String>> {
+    let longest = picture.width().max(picture.height());
+    let smaller = SMALLER_TRIES.into_iter().filter(|side| *side < longest);
+    let found = detect_qr_codes(picture.clone());
+    if !found.is_empty() {
+        return found;
+    }
+    smaller
+        .map(|side| {
+            let scaled = |length: u32| (length * side / longest).max(1);
+            let (width, height) = (scaled(picture.width()), scaled(picture.height()));
+            detect_qr_codes(resize(picture, width, height, FilterType::Triangle))
+        })
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
+}
+
+fn detect_qr_codes(picture: GrayImage) -> Vec<Zeroizing<String>> {
+    let mut hints = DecodeHints {
+        PossibleFormats: Some([BarcodeFormat::QR_CODE].into()),
+        TryHarder: Some(true),
+        ..Default::default()
+    };
+    let (width, height) = picture.dimensions();
+    let detect = AssertUnwindSafe(|| {
+        detect_multiple_in_luma_with_hints(picture.into_raw(), width, height, &mut hints)
+    });
+    let Ok(Ok(found)) = catch_unwind(detect) else {
+        return Vec::new();
+    };
+    found
+        .iter()
+        .map(|code| Zeroizing::new(code.getText().to_owned()))
+        .collect()
 }
 
 fn decode_component(text: &str) -> String {
@@ -522,5 +561,45 @@ mod tests {
         );
         assert!(parse_qr_image(&picture("https://example.com")).is_err());
         assert!(parse_qr_image(b"not an image").is_err());
+    }
+
+    #[test]
+    fn reads_several_large_codes_from_one_bad_photo() {
+        let export = |part: u8| {
+            let accounts = (0..10).flat_map(|number| {
+                let secret: Vec<u8> = (0..20).map(|byte| byte * 7 + number * 11 + part).collect();
+                let name = format!("Service {number}:somebody{number}@example.com");
+                let account = [field(1, &secret), field(2, name.as_bytes())].concat();
+                field(1, &account)
+            });
+            let payload: Vec<u8> = accounts.chain([3 << 3, 2, 4 << 3, part]).collect();
+            let data = data_encoding::BASE64.encode(&payload);
+            format!(
+                "otpauth-migration://offline?data={}",
+                data.replace('+', "%2B")
+            )
+        };
+        let mut photo = image::GrayImage::from_pixel(2600, 1500, image::Luma([60]));
+        for part in 0..2 {
+            let code = qrcode::QrCode::new(export(part)).unwrap();
+            let code = code
+                .render::<image::Luma<u8>>()
+                .module_dimensions(8, 8)
+                .build();
+            image::imageops::overlay(&mut photo, &code, 120 + 1240 * i64::from(part), 200);
+        }
+        let mut photo = image::imageops::blur(&photo, 3.);
+        for (x, y, pixel) in photo.enumerate_pixels_mut() {
+            let shade = 1. - 0.6 * x as f32 / 2600.;
+            let noise = ((x * 7919) ^ (y * 104_729)) % 23;
+            pixel.0[0] = ((f32::from(pixel.0[0]) * shade) as u8).saturating_add(noise as u8);
+        }
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        photo.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+
+        let mut found = parse_qr_image(&jpeg.into_inner()).unwrap();
+        found.sort_by_key(|import| import.part);
+        let expected: Vec<_> = (0..2).map(|part| parse(&export(part)).unwrap()).collect();
+        assert_eq!(found, expected);
     }
 }

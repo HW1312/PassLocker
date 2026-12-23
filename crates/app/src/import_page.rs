@@ -13,9 +13,9 @@ use gpui_kit::{
     *,
 };
 use vault_core::{
-    Error, Source,
+    Error, Source, VaultData,
     import::{self, ImportPreview, ImportStatus, OtpTarget},
-    otp::{self, OtpAccount},
+    otp::{self, OtpAccount, OtpImport},
     unix_now,
 };
 
@@ -30,7 +30,7 @@ use crate::{
 #[derive(Default)]
 pub struct ImportState {
     csv: Option<CsvPreview>,
-    otp: Option<OtpPreview>,
+    otp: OtpPreview,
 }
 
 #[derive(Clone)]
@@ -40,10 +40,15 @@ struct CsvPreview {
     source: Option<Source>,
 }
 
+#[derive(Default)]
 struct OtpPreview {
+    found: Vec<OtpImport>,
     matched: Vec<(OtpAccount, OtpTarget)>,
-    warnings: Vec<String>,
+    failed: Vec<String>,
+    reading: bool,
 }
+
+const MOST_PARTS: u32 = 100;
 
 fn passwords_count(count: usize) -> String {
     match count {
@@ -52,38 +57,65 @@ fn passwords_count(count: usize) -> String {
     }
 }
 
-fn read_qr_files(paths: &[PathBuf]) -> Result<(Vec<OtpAccount>, Vec<String>), String> {
-    let (mut accounts, mut warnings, mut unsupported) = (Vec::new(), Vec::new(), 0);
-    let mut parts: Vec<(u32, u32)> = Vec::new();
+fn read_qr_files(paths: &[PathBuf]) -> (Vec<OtpImport>, Vec<String>) {
+    let (mut found, mut failed) = (Vec::new(), Vec::new());
     for path in paths {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let bytes = std::fs::read(path).map_err(|error| format!("{name}: {error}"))?;
-        for found in otp::parse_qr_image(&bytes).map_err(|error| format!("{name}: {error}"))? {
-            accounts.extend(found.accounts);
-            unsupported += found.unsupported;
-            parts.extend(found.part);
+        let read = std::fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| otp::parse_qr_image(&bytes).map_err(|error| error.to_string()));
+        match read {
+            Ok(imports) => found.extend(imports),
+            Err(error) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                failed.push(format!("{name}: {error}"));
+            }
         }
     }
-    parts.sort_unstable();
-    parts.dedup();
-    if let Some(&(_, total)) = parts.first()
-        && (parts.len() as u32) < total
-    {
-        warnings.push(format!(
-            "The export consists of {total} QR codes, only {} have been read.",
-            parts.len()
-        ));
+    (found, failed)
+}
+
+impl OtpPreview {
+    fn add(&mut self, found: Vec<OtpImport>, failed: Vec<String>, data: &VaultData) {
+        for import in found {
+            if !self.found.contains(&import) {
+                self.found.push(import);
+            }
+        }
+        self.failed = failed;
+        let accounts = self.found.iter().flat_map(|import| import.accounts.clone());
+        self.matched = import::match_otp(accounts.collect(), data);
     }
-    if unsupported > 0 {
-        warnings.push(format!(
-            "Accounts missing because their type is not supported (e.g. HOTP): {unsupported}."
-        ));
+
+    fn missing(&self) -> Option<String> {
+        let parts: Vec<(u32, u32)> = self.found.iter().filter_map(|import| import.part).collect();
+        let total = parts.iter().map(|(_, total)| *total).max()?;
+        let missing: Vec<String> = (1..=total.min(MOST_PARTS))
+            .filter(|number| !parts.iter().any(|(part, _)| part == number))
+            .map(|number| number.to_string())
+            .collect();
+        let (last, others) = missing.split_last()?;
+        Some(if others.is_empty() {
+            format!("QR code {last} of {total} is still missing.")
+        } else {
+            format!(
+                "QR codes {} and {last} of {total} are still missing.",
+                others.join(", ")
+            )
+        })
     }
-    Ok((accounts, warnings))
+
+    fn warnings(&self) -> Vec<String> {
+        let unsupported: usize = self.found.iter().map(|import| import.unsupported).sum();
+        let unsupported = (unsupported > 0).then(|| {
+            format!(
+                "Accounts missing because their type is not supported (e.g. HOTP): {unsupported}."
+            )
+        });
+        let mut warnings = self.failed.clone();
+        warnings.extend(self.missing());
+        warnings.extend(unsupported);
+        warnings
+    }
 }
 
 impl PassLocker {
@@ -263,6 +295,12 @@ impl PassLocker {
     }
 
     pub fn pick_otp_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "ui-driver")]
+        if let Some(folder) = std::env::var_os("PASSLOCKER_TEST_QR_DIR") {
+            let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            let paths = files.map(|file| file.path()).collect();
+            return self.read_otp_images(paths, window, cx);
+        }
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -273,18 +311,31 @@ impl PassLocker {
             let Ok(Ok(Some(paths))) = chosen.await else {
                 return;
             };
-            let read = cx
+            this.update_in(cx, |this, window, cx| {
+                this.read_otp_images(paths, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn read_otp_images(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(main) = self.main() else { return };
+        main.import.otp.reading = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let (found, failed) = cx
                 .background_spawn(async move { read_qr_files(&paths) })
                 .await;
-            this.update_in(cx, |this, window, cx| {
+            this.update(cx, |this, cx| {
                 let Some(main) = this.main() else { return };
-                match read {
-                    Ok((accounts, warnings)) => {
-                        let matched = import::match_otp(accounts, &main.vault.data);
-                        main.import.otp = Some(OtpPreview { matched, warnings });
-                    }
-                    Err(message) => window.push_notification(Notification::error(message), cx),
-                }
+                main.import.otp.reading = false;
+                main.import.otp.add(found, failed, &main.vault.data);
                 cx.notify();
             })
             .ok();
@@ -293,7 +344,7 @@ impl PassLocker {
     }
 
     fn apply_otp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(preview) = self.main().and_then(|main| main.import.otp.take()) else {
+        let Some(preview) = self.main().map(|main| std::mem::take(&mut main.import.otp)) else {
             return;
         };
         let matched = preview.matched.clone();
@@ -309,7 +360,7 @@ impl PassLocker {
             }
             None => {
                 if let Some(main) = self.main() {
-                    main.import.otp = Some(preview);
+                    main.import.otp = preview;
                 }
             }
         }
@@ -513,81 +564,95 @@ impl PassLocker {
                 );
         }
 
+        let mut warnings_hint = None;
         let mut otp = card(cx)
             .child(div().font_semibold().child("Codes from Google Authenticator"))
             .child(hint(
-                "In the app, choose “Transfer accounts → Export accounts” and get the QR codes onto your PC as images. Delete the images afterwards, they contain your OTP secrets.",
+                "In the app, choose “Transfer accounts → Export accounts” and get the QR codes onto your PC as images. You can choose several images at once. Delete the images afterwards, they contain your OTP secrets.",
                 cx,
             ));
-        if let Some(preview) = &state.otp {
-            let changes = preview
-                .matched
-                .iter()
-                .filter(|(_, target)| *target != OtpTarget::Duplicate)
-                .count();
-            otp = otp
-                .children(preview.matched.iter().map(|(account, target)| {
-                    let effect = match target {
-                        OtpTarget::Attach(id) => format!(
-                            "→ added to “{}”",
-                            main.vault
-                                .data
-                                .get(*id)
-                                .map_or("?", |entry| entry.title.as_str())
-                        ),
-                        OtpTarget::New => "→ new entry".into(),
-                        OtpTarget::Duplicate => "already in the vault".into(),
-                    };
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("{} {}", account.issuer, account.account)),
-                        )
-                        .child(hint(effect, cx).flex_none())
-                }))
-                .children(
-                    preview
-                        .warnings
-                        .iter()
-                        .map(|warning| div().text_color(cx.theme().warning).child(warning.clone())),
-                )
-                .child(
-                    row()
-                        .child(
+        let preview = &state.otp;
+        let changes = preview
+            .matched
+            .iter()
+            .filter(|(_, target)| *target != OtpTarget::Duplicate)
+            .count();
+        let started = !preview.matched.is_empty();
+        let warnings = preview.warnings();
+        if !preview.failed.is_empty() {
+            warnings_hint = Some(hint(
+                "For a photo, let one QR code fill the picture, hold the camera straight and avoid reflections. If your phone allows it, a screenshot works best.",
+                cx,
+            ));
+        }
+        otp = otp
+            .children(preview.matched.iter().map(|(account, target)| {
+                let effect = match target {
+                    OtpTarget::Attach(id) => format!(
+                        "→ added to “{}”",
+                        main.vault
+                            .data
+                            .get(*id)
+                            .map_or("?", |entry| entry.title.as_str())
+                    ),
+                    OtpTarget::New => "→ new entry".into(),
+                    OtpTarget::Duplicate => "already in the vault".into(),
+                };
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{} {}", account.issuer, account.account)),
+                    )
+                    .child(hint(effect, cx).flex_none())
+            }))
+            .children(
+                warnings
+                    .into_iter()
+                    .map(|warning| div().text_color(cx.theme().warning).child(warning)),
+            )
+            .children(warnings_hint)
+            .child(
+                row()
+                    .when(started, |buttons| {
+                        buttons.child(
                             Button::new("apply-otp")
                                 .primary()
                                 .label(format!("Import {changes}"))
-                                .disabled(changes == 0)
+                                .disabled(changes == 0 || preview.reading)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.apply_otp(window, cx)),
                                 ),
                         )
-                        .child(Button::new("cancel-otp").ghost().label("Cancel").on_click(
+                    })
+                    .child(
+                        Button::new("pick-otp")
+                            .outline()
+                            .icon(IconName::QrCode)
+                            .label(if started {
+                                "Add more images …"
+                            } else {
+                                "Choose QR images …"
+                            })
+                            .loading(preview.reading)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.pick_otp_images(window, cx)),
+                            ),
+                    )
+                    .when(started, |buttons| {
+                        buttons.child(Button::new("cancel-otp").ghost().label("Cancel").on_click(
                             cx.listener(|this, _, _, cx| {
                                 if let Some(main) = this.main() {
-                                    main.import.otp = None;
+                                    main.import.otp = OtpPreview::default();
                                     cx.notify();
                                 }
                             }),
-                        )),
-                );
-        } else {
-            otp = otp.child(
-                row().child(
-                    Button::new("pick-otp")
-                        .outline()
-                        .icon(IconName::QrCode)
-                        .label("Choose QR images …")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.pick_otp_images(window, cx)),
-                        ),
-                ),
+                        ))
+                    }),
             );
-        }
         page("import").child(
             v_flex()
                 .w_full()
