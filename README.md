@@ -23,6 +23,8 @@ Written in Rust, with a user interface built on
 - Website icons without a download: they come from the local icon stores of
   Chrome, Edge and Brave
 - Recovery key and the last 10 backups, all encrypted
+- Stays next to the clock when you close the window. Right-click the icon to
+  lock or quit
 - Updates from GitHub, installed with one click. The daily check is off
   until you allow it
 
@@ -86,7 +88,8 @@ UI tests. Never enable it in a build you actually use.
 - **Someone modifies the file:** this is detected and the file does not open.
 - **Crash or power loss while saving:** the previous state stays valid.
 - **Unattended PC:** locks after 5 minutes without input (adjustable from 1 to
-  60) and together with Windows.
+  60) and together with Windows, also while the window is closed and only the
+  icon next to the clock is left.
 - **Simple stealers:** other programs without admin rights cannot read
   PassLocker's memory, and the window does not show up in screenshots or screen
   sharing (can be turned off in the settings). Once installed, the program sits in a folder only admins can change.

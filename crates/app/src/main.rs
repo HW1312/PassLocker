@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod authenticator_page;
 mod browsers;
+mod drag;
 mod entries;
 mod favicons;
 mod gate;
@@ -16,6 +17,7 @@ mod secrets;
 mod settings_page;
 mod setup_window;
 mod theme;
+mod tray;
 mod update;
 mod updates;
 mod widgets;
@@ -72,6 +74,7 @@ pub fn open_app(cx: &mut App) -> Task<Result<()>> {
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title("PassLocker");
+        drag::install(&*window);
         let screen = platform::set_capture_blocked(&*window, true);
         let launch = cx.global::<Launch>();
         let mut missing = Vec::new();
@@ -103,6 +106,9 @@ fn main() -> ExitCode {
         directory: data_dir(&arguments),
     };
     let job = setup_job(&arguments);
+    if job.is_none() && launch.directory.as_deref().is_some_and(tray::open_running) {
+        return ExitCode::SUCCESS;
+    }
     gpui_kit::application()
         .with_assets(assets::AppAssets)
         .run(move |cx| {

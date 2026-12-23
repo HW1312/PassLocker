@@ -22,7 +22,7 @@ use vault_core::{
 
 use crate::{
     app::{Main, NAVIGATION_WIDTH, PassLocker, Screen, Section},
-    browsers,
+    browsers, drag,
     secrets::{FieldEditor, edit_fields, kind_tile, line_count, read_fields},
     widgets::{
         card, choice, empty_state, heading, hint, labeled, letter_tile, read_secret, row,
@@ -828,6 +828,9 @@ impl PassLocker {
             .role(Role::Button)
             .aria_label(entry.title.clone())
             .tab_index(0)
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                drag::press(event, window)
+            })
             .w(width)
             .h(CARD_HEIGHT)
             .flex_none()

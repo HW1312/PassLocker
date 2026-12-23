@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use crate::{
     assets::LOGO,
-    installer,
+    drag, installer,
     update::{self, Release},
     widgets::{heading, hint, row},
 };
@@ -68,6 +68,7 @@ impl SetupWindow {
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("PassLocker");
+            drag::install(&*window);
             let update = matches!(job, Job::Update(_));
             cx.new(|cx| {
                 let mut this = Self {
@@ -95,7 +96,7 @@ impl SetupWindow {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.job, Job::Update(_)) && installer::other_instance_runs() {
-            self.stage = Stage::Failed("PassLocker is still open. Please close it first.".into());
+            self.stage = Stage::Failed("PassLocker is still running. Right-click its icon next to the clock and choose Quit.".into());
             cx.notify();
             return;
         }
@@ -380,6 +381,7 @@ impl Render for SetupWindow {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .child(drag::drag_anywhere())
             .child(
                 TitleBar::new()
                     .window_controls(false)

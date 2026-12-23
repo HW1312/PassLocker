@@ -171,7 +171,7 @@ impl PassLocker {
                 .child(
                     card(cx)
                         .child(title("Lock automatically"))
-                        .child(hint("After this many minutes without input in PassLocker. It always locks immediately together with Windows (Win+L).", cx))
+                        .child(hint("After this many minutes without input in PassLocker. It always locks immediately together with Windows (Win+L). Closing the window keeps PassLocker running next to the clock, where this still applies. Right-click its icon to lock or quit.", cx))
                         .child(row().children(
                             AUTO_LOCK_CHOICES.map(|option| {
                                 choice(

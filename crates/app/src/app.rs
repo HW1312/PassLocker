@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -21,6 +21,7 @@ use vault_core::{EntryId, Source, StoreState, Vault, VaultStore, import::site};
 
 use crate::{
     browsers::{self, Browser, ExportWatch},
+    drag,
     entries::Editor,
     favicons::{self, Icons},
     gate::{BackupPicker, NewPassword, Setup, ShowRecoveryKey, Unlock, on_enter},
@@ -28,6 +29,7 @@ use crate::{
     import_page::ImportState,
     platform::{self, ClipboardTicket},
     settings_page::SettingsState,
+    tray::{Tray, TrayEvent},
     updates::Updates,
     widgets::text_input,
 };
@@ -88,6 +90,7 @@ pub struct PassLocker {
     last_activity: Instant,
     clipboard: Option<(ClipboardTicket, Instant)>,
     pub focus: FocusHandle,
+    tray: Option<Tray>,
     _ticker: Task<()>,
 }
 
@@ -99,6 +102,7 @@ impl PassLocker {
         cx: &mut Context<Self>,
     ) -> Self {
         let opened = directory
+            .clone()
             .ok_or_else(|| "No folder for the vault is known.".to_owned())
             .and_then(|directory| VaultStore::open(directory).map_err(|error| error.to_string()));
         let (store, screen) = match opened {
@@ -124,10 +128,13 @@ impl PassLocker {
         })
         .detach();
         let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            this.update(cx, |this, cx| this.before_exit(cx)).ok();
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| this.close_window(window, cx))
+                .unwrap_or(true)
         });
+        let tray = directory
+            .filter(|_| store.is_some())
+            .and_then(|directory| Self::add_tray(&directory, window, cx));
 
         let mut this = Self {
             store,
@@ -141,6 +148,7 @@ impl PassLocker {
             last_activity: Instant::now(),
             clipboard: None,
             focus: cx.focus_handle(),
+            tray,
             _ticker: ticker,
         };
         match screen {
@@ -148,6 +156,48 @@ impl PassLocker {
             None => this.show_gate(window, cx),
         }
         this
+    }
+
+    fn add_tray(directory: &Path, window: &Window, cx: &mut Context<Self>) -> Option<Tray> {
+        let (this, window) = (cx.weak_entity(), window.to_async(cx));
+        let listener = move |event| {
+            let this = this.clone();
+            window
+                .spawn(async move |cx| {
+                    this.update_in(cx, |this, window, cx| this.on_tray(event, window, cx))
+                        .ok();
+                })
+                .detach();
+        };
+        Tray::new(directory, listener).ok()
+    }
+
+    fn on_tray(&mut self, event: TrayEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            TrayEvent::Open => {
+                platform::set_visible(&*window, true);
+                window.activate_window();
+            }
+            TrayEvent::Lock => self.lock(window, cx),
+            TrayEvent::Quit => {
+                self.before_exit(cx);
+                self.tray = None;
+                cx.quit();
+            }
+        }
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.tray.is_none() {
+            self.before_exit(cx);
+            return true;
+        }
+        if let Some(main) = self.main() {
+            main.revealed = None;
+        }
+        platform::set_visible(&*window, false);
+        cx.notify();
+        false
     }
 
     pub fn show_gate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -578,6 +628,7 @@ impl Render for PassLocker {
                         .update(cx, |search, cx| search.focus(window, cx));
                 }
             }))
+            .child(drag::drag_anywhere())
             .child(TitleBar::new().child(div().text_sm().child("PassLocker")))
             .child(content)
     }

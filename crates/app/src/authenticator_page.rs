@@ -15,6 +15,7 @@ use vault_core::{Entry, unix_now};
 
 use crate::{
     app::{Main, PassLocker, Section},
+    drag,
     entries::{CARD_GAP, PAGE_PADDING, centered, columns, page},
     widgets::{action_tile, heading, hint, row, welcome},
 };
@@ -130,6 +131,9 @@ impl PassLocker {
                 .role(Role::Button)
                 .aria_label(format!("Copy code for {}", entry.title))
                 .tab_index(0)
+                .on_mouse_down(MouseButton::Left, |event, window, _| {
+                    drag::press(event, window)
+                })
                 .w(width)
                 .flex_none()
                 .gap_3()

@@ -60,8 +60,9 @@ use windows::{
                 SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
             },
             WindowsAndMessaging::{
-                DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, SetWindowDisplayAffinity,
-                WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
+                DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+                SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+                WDA_NONE,
             },
         },
     },
@@ -88,14 +89,22 @@ pub fn protect_process() -> Result<()> {
     }
 }
 
+pub fn handle(window: &impl HasWindowHandle) -> Option<HWND> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+pub fn set_visible(window: &impl HasWindowHandle, visible: bool) {
+    if let Some(window) = handle(window) {
+        // SAFETY: The handle belongs to the window, which is still open.
+        let _ = unsafe { ShowWindow(window, if visible { SW_SHOW } else { SW_HIDE }) };
+    }
+}
+
 pub fn set_capture_blocked(window: &impl HasWindowHandle, blocked: bool) -> Result<()> {
-    let handle = window
-        .window_handle()
-        .map_err(|_| windows::core::Error::from_thread())?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return Ok(());
-    };
-    let window = HWND(handle.hwnd.get() as *mut _);
+    let window = handle(window).ok_or_else(windows::core::Error::from_thread)?;
     // SAFETY: The handle belongs to the window, which is still open.
     unsafe {
         if !blocked {
