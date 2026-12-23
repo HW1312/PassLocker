@@ -309,6 +309,29 @@ mod tests {
         }
     }
 
+    fn drop_debug_privilege() {
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Security::{
+                AdjustTokenPrivileges, LookupPrivilegeValueW, SE_DEBUG_NAME,
+                TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+            },
+            System::Threading::OpenProcessToken,
+        };
+        let mut token = HANDLE::default();
+        let mut privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let access = TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY;
+            OpenProcessToken(GetCurrentProcess(), access, &mut token).unwrap();
+            LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut privileges.Privileges[0].Luid).unwrap();
+            AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None).unwrap();
+            CloseHandle(token).unwrap();
+        }
+    }
+
     #[test]
     fn other_programs_cannot_open_the_process_for_reading_or_writing() {
         use windows::Win32::{
@@ -331,6 +354,7 @@ mod tests {
             PROCESS_DUP_HANDLE,
             WRITE_DAC,
         ];
+        drop_debug_privilege();
         assert!(forbidden.into_iter().all(can_open));
         protect_process().unwrap();
         assert!(!forbidden.into_iter().any(can_open));
