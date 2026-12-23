@@ -235,6 +235,7 @@ impl PassLocker {
                             )
                         })),
                 )
+                .child(self.extension_card(main, cx))
                 .child(self.updates_card(main, cx))
         )
     }

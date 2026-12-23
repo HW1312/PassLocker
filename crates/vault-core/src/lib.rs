@@ -8,6 +8,7 @@ pub mod recovery;
 pub mod secret;
 pub mod store;
 pub mod vault;
+pub mod website;
 
 pub use error::{Error, Result};
 pub use format::KdfParams;
@@ -16,6 +17,7 @@ pub use recovery::RecoveryKey;
 pub use secret::Secret;
 pub use store::{StoreState, VaultStore};
 pub use vault::Vault;
+pub use website::Website;
 
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()

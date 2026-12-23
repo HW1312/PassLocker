@@ -194,6 +194,8 @@ pub struct VaultData {
     pub allow_screenshots: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_extension: bool,
 }
 
 impl VaultData {

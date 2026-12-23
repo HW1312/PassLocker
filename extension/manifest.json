@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "PassLocker",
+  "version": "1.0.0",
+  "description": "Fills in logins from the PassLocker app on this PC. No account and no server.",
+  "homepage_url": "https://github.com/HW1312/PassLocker",
+  "minimum_chrome_version": "130",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwG7mmQg1QOs9Uh/5yp+kENFytNXOLzcgv8plIYwQvFhfIQk/zqprIUb7mVi9W8JGSpyMwlU963Um70eI+itUF3eJckakPUBUQXPYeBMkYDkcn2cT+eM46WDi78wc+bCzLnugcPaBogLJIEYTfmTgnOQQRvnwQ4LzYolX2M/GwWe7MPvDRaf1k3pt8KpoRoMXVptiPE9jA6hlwIQJlSlZ+qoMFMuFy0YU09FN+2rGISBsq9QZs3RZjY7+GgRnhE5A2uX87J3vezwt2UZCiyi5M1t4wJ0UHSc7TLFbAZN+UV5Hgswomavtr+NIWUNyJAfgL6t7mPpns1LNqJxYh4uWIQIDAQAB",
+  "permissions": ["activeTab", "nativeMessaging", "scripting"],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "web_accessible_resources": [
+    {
+      "resources": ["popup.html"],
+      "matches": ["https://*/*"],
+      "use_dynamic_url": true
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Fill in a login with PassLocker"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Ctrl+Shift+L" }
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'"
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  }
+}

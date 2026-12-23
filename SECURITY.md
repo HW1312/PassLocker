@@ -15,6 +15,8 @@ against", for example:
 
 - reading or changing a vault without the master password or recovery key
 - secrets ending up unencrypted in files, logs or the clipboard history
+- the browser extension or the app handing a login to the wrong website, or to a
+  program that you did not allow
 - losing data while saving, restoring or importing
 - release files that were not built from the published source code
 - getting PassLocker to install an update that is not from this repository

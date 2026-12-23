@@ -24,13 +24,15 @@ Written in Rust, with a user interface built on
   Duplicates are detected, and entries are grouped by profile
 - Website icons without a download: they come from the local icon stores of
   Chrome, Edge and Brave
+- Browser extension for Chrome, Edge and Brave that fills in logins and one-time
+  codes, see below
 - Recovery key and the last 10 backups, all encrypted
 - Stays next to the clock when you close the window. Right-click the icon to
   lock or quit
 - Updates from GitHub, installed with one click. The daily check is off
   until you allow it
 
-Not included yet: autofill, a mobile app, sync.
+Not included yet: a mobile app, sync.
 
 ## Installing
 
@@ -50,6 +52,28 @@ check that yourself with the [GitHub CLI](https://cli.github.com):
 ```powershell
 gh attestation verify PassLocker-Setup.exe --repo HW1312/PassLocker
 ```
+
+## Browser extension
+
+The extension in [extension](extension) fills in logins on the page you are on.
+Click its icon or press `Ctrl+Shift+L`, then pick a login. It is off until you
+turn on "Allow the browser extension" in the settings.
+
+- It cannot see your websites in general, only the page on which you click it.
+- If you turn on "Show in login fields" in its popup, a small button appears
+  right in the fields. Only then does the browser ask to give it access to all
+  https websites.
+- Nothing is filled in without your click, and a page cannot read the list or
+  cover it up to steal a click.
+- It stores no logins. It asks the running app, which has to be unlocked.
+- The app decides which logins belong to a website: only those of the same
+  domain, and on unencrypted `http://` pages only logins saved for them.
+- The first time after a browser start, PassLocker asks whether this browser may
+  fill in logins.
+
+What it does with data is described in the [privacy policy](docs/PRIVACY.md).
+Until it is in the Chrome Web Store, you can load the folder `extension` by hand:
+open `chrome://extensions`, turn on "Developer mode" and choose "Load unpacked".
 
 ## Updates
 
@@ -102,14 +126,16 @@ UI tests. Never enable it in a build you actually use.
 
 - **Targeted malware on your PC.** It can record the master password while you
   type it, read the clipboard or show you a fake window. With admin rights it
-  can also get at the memory.
+  can also get at the memory. While the browser extension is allowed, it could
+  pose as your browser or take over the browser itself and ask for logins.
 - **Traces in memory.** Keys and secrets are wiped, but text in input fields and
   on the screen is not reliably removed.
 - **Older copies.** Putting back an old vault file is not detected. Old backups
   can still be opened with the password used at the time.
 - **Losing both the master password and the recovery key.** Your data is gone
   then, there is no back door.
-- **Phishing.** Without autofill, only you check whether a website is genuine.
+- **Phishing without the extension.** The extension offers nothing on lookalike
+  websites. If you copy and paste instead, only you check the address.
 
 Keeping passwords and OTP codes in the same vault is convenient, but it almost
 turns two factors back into one. Better keep the OTP for your email account

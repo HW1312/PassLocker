@@ -42,9 +42,9 @@ authenticated data (AAD):
 JSON in UTF-8, padded with spaces to a multiple of 4096 bytes:
 `{"entries": [{"id", "kind", "title", "url", "username", "password", "notes",
 "otp", "fields", "sources", "group", "environment", "created_at", "updated_at", "deleted_at"}],
-"auto_lock_minutes", "allow_screenshots", "check_updates"}`.
+"auto_lock_minutes", "allow_screenshots", "check_updates", "browser_extension"}`.
 `kind`, `otp`, `fields`, `sources`, `group`, `environment`, `deleted_at`, `auto_lock_minutes`,
-`allow_screenshots` and `check_updates` are missing if they are not set. Without `kind` an entry is a
+`allow_screenshots`, `check_updates` and `browser_extension` are missing if they are not set. Without `kind` an entry is a
 login. The other kinds, such as `api_key` or `ssh_key`, keep their content in
 `fields`, a list of `{"label", "kind", "value"}` whose `kind` is `text`, `hidden`
 or `block`. `sources` is a list of `{"browser", "profile", "name"}`. Times are

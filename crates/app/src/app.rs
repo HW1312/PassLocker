@@ -24,6 +24,7 @@ use crate::{
     browsers::{self, Browser, ExportWatch},
     drag,
     entries::Editor,
+    extension::Link,
     favicons::{self, Icons},
     gate::{BackupPicker, NewPassword, Setup, ShowRecoveryKey, Unlock, on_enter},
     generator_page::GeneratorState,
@@ -89,6 +90,8 @@ pub struct PassLocker {
     pub export_watch: Option<ExportWatch>,
     pub leftover: Option<PathBuf>,
     pub updates: Updates,
+    pub directory: Option<PathBuf>,
+    pub link: Link,
     capture_blocked: bool,
     last_activity: Instant,
     clipboard: Option<(ClipboardTicket, Instant)>,
@@ -136,6 +139,7 @@ impl PassLocker {
                 .unwrap_or(true)
         });
         let tray = directory
+            .clone()
             .filter(|_| store.is_some())
             .and_then(|directory| Self::add_tray(&directory, window, cx));
 
@@ -147,6 +151,8 @@ impl PassLocker {
             export_watch: None,
             leftover: None,
             updates: Updates::default(),
+            directory,
+            link: Link::default(),
             capture_blocked: true,
             last_activity: Instant::now(),
             clipboard: None,
@@ -158,6 +164,7 @@ impl PassLocker {
             Some(screen) => this.screen = screen,
             None => this.show_gate(window, cx),
         }
+        this.listen_to_browsers(window, cx);
         this
     }
 
@@ -248,6 +255,7 @@ impl PassLocker {
         self.load_test_import(window, cx);
         self.last_activity = Instant::now();
         window.focus(&self.focus, cx);
+        self.sync_browser_link(window, cx);
         self.ask_about_updates(window, cx);
         cx.notify();
     }
@@ -310,6 +318,7 @@ impl PassLocker {
         self.autosave(cx);
         self.clear_clipboard();
         window.close_all_dialogs(cx);
+        self.link.stop_asking();
         window.clear_notifications(cx);
         if let Some(main) = self.main() {
             for (_, icon) in main.icons.drain() {
@@ -389,6 +398,10 @@ impl PassLocker {
             Ok(()) => format!("Unsaved changes to “{title}” were saved when locking."),
             Err(error) => format!("Unsaved changes to “{title}” were lost: {error}"),
         });
+    }
+
+    pub fn note_activity(&mut self) {
+        self.last_activity = Instant::now();
     }
 
     fn before_exit(&mut self, cx: &mut App) {

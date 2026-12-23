@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    platform,
+    extension, platform,
     update::{self, Release},
 };
 
@@ -162,7 +162,9 @@ pub fn apply(setup: &[u8]) -> Result<(), String> {
 
 pub fn uninstall() -> Result<(), String> {
     let program = installed_program().ok_or("PassLocker is not installed.")?;
-    elevated(&program, REMOVE)
+    elevated(&program, REMOVE)?;
+    extension::unregister();
+    Ok(())
 }
 
 pub fn run_task(arguments: &[std::ffi::OsString]) -> Option<ExitCode> {

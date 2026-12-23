@@ -11,11 +11,13 @@ publish.workspace = true
 ui-driver = ["gpui-kit/driver"]
 
 [dependencies]
+async-channel = "2"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 jiff = "1"
 raw-window-handle = "0.6"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "serialize"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 vault-core = { path = "../vault-core" }
@@ -27,6 +29,8 @@ windows = { version = "0.62", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",

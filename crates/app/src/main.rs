@@ -6,6 +6,7 @@ mod authenticator_page;
 mod browsers;
 mod drag;
 mod entries;
+mod extension;
 mod favicons;
 mod gate;
 mod generator_page;
@@ -13,6 +14,7 @@ mod groups;
 mod http;
 mod import_page;
 mod installer;
+mod pipe;
 mod platform;
 mod secrets;
 mod settings_page;
@@ -102,9 +104,13 @@ fn main() -> ExitCode {
     if let Some(result) = installer::run_task(&arguments) {
         return result;
     }
+    let directory = data_dir(&arguments);
+    if let Some(result) = extension::run_helper(&arguments, directory.as_deref()) {
+        return result;
+    }
     let launch = Launch {
         memory_protected: platform::protect_process().is_ok(),
-        directory: data_dir(&arguments),
+        directory,
     };
     let job = setup_job(&arguments);
     if job.is_none() && launch.directory.as_deref().is_some_and(tray::open_running) {

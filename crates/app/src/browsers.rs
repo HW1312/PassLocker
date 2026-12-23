@@ -16,7 +16,7 @@ use gpui_kit::{
 use image::{Frame, RgbaImage};
 use vault_core::Source;
 
-use crate::platform;
+use crate::platform::{self, Program};
 
 struct Known {
     name: &'static str,
@@ -94,6 +94,17 @@ pub fn detect() -> Vec<Browser> {
             })
         })
         .collect()
+}
+
+pub fn name_of(program: &Program) -> String {
+    let known = KNOWN.iter().find(|known| program.is_named(known.program));
+    known.map_or_else(
+        || {
+            let name = program.path.file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        },
+        |known| known.name.to_owned(),
+    )
 }
 
 fn profiles(browser: &str, local_state: &[u8]) -> Vec<Source> {

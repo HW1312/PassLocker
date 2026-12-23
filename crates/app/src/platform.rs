@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -10,8 +11,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GlobalFree, HANDLE,
-            HGLOBAL, HLOCAL, HWND, LocalFree,
+            CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+            ERROR_SUCCESS, FILETIME, GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LPARAM, LocalFree,
         },
         Graphics::Gdi::{
             BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
@@ -47,7 +48,7 @@ use windows::{
                 WTSQuerySessionInformationW, WTSSessionInfoEx,
             },
             Threading::{
-                GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, INFINITE, OpenProcess,
+                GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess,
                 PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
                 WaitForSingleObject,
             },
@@ -60,13 +61,13 @@ use windows::{
                 SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
             },
             WindowsAndMessaging::{
-                DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-                SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
-                WDA_NONE,
+                DestroyIcon, EnumWindows, GetIconInfo, GetWindowThreadProcessId, HICON, ICONINFO,
+                SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SetWindowDisplayAffinity, ShowWindow,
+                WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
             },
         },
     },
-    core::{GUID, Interface, PCWSTR, PWSTR, Result, w},
+    core::{BOOL, GUID, Interface, PCWSTR, PWSTR, Result, w},
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -329,40 +330,97 @@ pub fn run_as_admin(program: &Path, arguments: &str) -> Result<Option<u32>> {
     }
 }
 
-pub fn runs_elsewhere(program: &Path) -> bool {
-    let program = program.to_string_lossy().to_lowercase();
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Program {
+    pub id: u32,
+    pub path: PathBuf,
+    started: u64,
+}
+
+impl Program {
+    pub fn of(id: u32) -> Option<Self> {
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let mut times = [FILETIME::default(); 4];
+        // SAFETY: `length` states the real size, and the handle is closed exactly once.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
+            let path = PWSTR(buffer.as_mut_ptr());
+            let [created, exited, kernel, user] = &mut times;
+            let read = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path, &mut length)
+                .and_then(|()| GetProcessTimes(process, created, exited, kernel, user));
+            let _ = CloseHandle(process);
+            read.ok()?;
+        }
+        let started = times[0];
+        Some(Self {
+            id,
+            path: OsString::from_wide(&buffer[..length as usize]).into(),
+            started: u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime),
+        })
+    }
+
+    pub fn current() -> Option<Self> {
+        Self::of(std::process::id())
+    }
+
+    pub fn parent(&self) -> Option<Self> {
+        let (_, parent) = processes().into_iter().find(|(id, _)| *id == self.id)?;
+        Self::of(parent).filter(|parent| parent.started <= self.started)
+    }
+
+    pub fn is_named(&self, name: &str) -> bool {
+        self.path
+            .file_name()
+            .is_some_and(|own| own.eq_ignore_ascii_case(name))
+    }
+}
+
+fn processes() -> Vec<(u32, u32)> {
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    // SAFETY: `entry` and `length` state their real sizes, and every handle is closed exactly once.
+    let mut found = Vec::new();
+    // SAFETY: `entry` states its real size, and the handle is closed exactly once.
     unsafe {
         let Ok(processes) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return false;
+            return found;
         };
-        let mut found = false;
         let mut more = Process32FirstW(processes, &mut entry).is_ok();
-        while more && !found {
-            let id = entry.th32ProcessID;
-            if id != GetCurrentProcessId()
-                && let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id)
-            {
-                let mut buffer = [0u16; 1024];
-                let mut length = buffer.len() as u32;
-                let path = PWSTR(buffer.as_mut_ptr());
-                if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path, &mut length)
-                    .is_ok()
-                {
-                    let path = String::from_utf16_lossy(&buffer[..length as usize]);
-                    found = path.to_lowercase() == program;
-                }
-                let _ = CloseHandle(process);
-            }
+        while more {
+            found.push((entry.th32ProcessID, entry.th32ParentProcessID));
             more = Process32NextW(processes, &mut entry).is_ok();
         }
         let _ = CloseHandle(processes);
-        found
     }
+    found
+}
+
+fn processes_with_windows() -> HashSet<u32> {
+    unsafe extern "system" fn note(window: HWND, found: LPARAM) -> BOOL {
+        let mut process = 0;
+        // SAFETY: `found` points to the set below, which outlives the enumeration.
+        unsafe {
+            GetWindowThreadProcessId(window, Some(&mut process));
+            (*(found.0 as *mut HashSet<u32>)).insert(process);
+        }
+        true.into()
+    }
+    let mut found = HashSet::new();
+    // SAFETY: `note` only runs during this call and is the only one using `found`.
+    let _ = unsafe { EnumWindows(Some(note), LPARAM(&raw mut found as isize)) };
+    found
+}
+
+pub fn runs_elsewhere(program: &Path) -> bool {
+    let program = program.to_string_lossy().to_lowercase();
+    let with_windows = processes_with_windows();
+    processes()
+        .into_iter()
+        .filter(|(id, _)| *id != std::process::id() && with_windows.contains(id))
+        .filter_map(|(id, _)| Program::of(id))
+        .any(|other| other.path.to_string_lossy().to_lowercase() == program)
 }
 
 pub fn create_shortcut(shortcut: &Path, program: &Path) -> Result<()> {
@@ -413,31 +471,73 @@ pub fn register_uninstaller(program: &Path, version: &str) -> Result<()> {
         (w!("NoRepair"), 1),
         (w!("EstimatedSize"), kilobytes),
     ];
-    let set = |name: PCWSTR, kind: REG_VALUE_TYPE, data: &[u8]| {
-        let (root, key) = UNINSTALLER;
-        // SAFETY: The length matches the data.
-        unsafe {
-            let data = (data.as_ptr().cast(), data.len() as u32);
-            RegSetKeyValueW(root, key, name, kind.0, Some(data.0), data.1).ok()
-        }
-    };
     for (name, text) in texts {
-        let bytes: Vec<u8> = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();
-        set(name, REG_SZ, &bytes)?;
+        set_registry_text(UNINSTALLER, name, &text)?;
     }
     for (name, number) in numbers {
-        set(name, REG_DWORD, &u32::to_le_bytes(number))?;
+        set_registry(UNINSTALLER, name, REG_DWORD, &u32::to_le_bytes(number))?;
     }
     Ok(())
 }
 
-pub fn unregister_uninstaller() -> Result<()> {
-    let (root, key) = UNINSTALLER;
-    // SAFETY: Only removes PassLocker's own key.
+fn set_registry(
+    (root, key): (HKEY, PCWSTR),
+    name: PCWSTR,
+    kind: REG_VALUE_TYPE,
+    data: &[u8],
+) -> Result<()> {
+    // SAFETY: The length matches the data.
+    unsafe {
+        let data = (data.as_ptr().cast(), data.len() as u32);
+        RegSetKeyValueW(root, key, name, kind.0, Some(data.0), data.1).ok()
+    }
+}
+
+fn set_registry_text(key: (HKEY, PCWSTR), name: PCWSTR, text: &str) -> Result<()> {
+    let bytes: Vec<u8> = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();
+    set_registry(key, name, REG_SZ, &bytes)
+}
+
+fn delete_registry((root, key): (HKEY, PCWSTR)) -> Result<()> {
+    // SAFETY: Only called for keys that belong to PassLocker.
     match unsafe { RegDeleteTreeW(root, key) } {
-        ERROR_FILE_NOT_FOUND => Ok(()),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
         status => status.ok(),
     }
+}
+
+const BROWSERS: &[&str] = if cfg!(feature = "ui-driver") {
+    &["Chromium"]
+} else {
+    &[
+        r"Google\Chrome",
+        r"Microsoft\Edge",
+        r"BraveSoftware\Brave-Browser",
+        "Chromium",
+    ]
+};
+
+fn browser_keys(host: &str) -> impl Iterator<Item = Vec<u16>> {
+    BROWSERS
+        .iter()
+        .map(move |browser| wide(format!(r"Software\{browser}\NativeMessagingHosts\{host}")))
+}
+
+pub fn register_browser_host(host: &str, manifest: &Path) -> Result<()> {
+    let manifest = manifest.to_string_lossy();
+    browser_keys(host).try_for_each(|key| {
+        let key = (HKEY_CURRENT_USER, PCWSTR(key.as_ptr()));
+        set_registry_text(key, PCWSTR::null(), &manifest)
+    })
+}
+
+pub fn unregister_browser_host(host: &str) -> Result<()> {
+    browser_keys(host)
+        .try_for_each(|key| delete_registry((HKEY_CURRENT_USER, PCWSTR(key.as_ptr()))))
+}
+
+pub fn unregister_uninstaller() -> Result<()> {
+    delete_registry(UNINSTALLER)
 }
 
 pub fn delete_on_restart(path: &Path) {
