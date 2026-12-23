@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use gpui_kit::{
@@ -38,6 +38,7 @@ actions!(passlocker, [LockNow, FocusSearch, NewEntry, CloseModal]);
 
 const SECONDS_PER_MINUTE: u64 = if cfg!(feature = "ui-driver") { 3 } else { 60 };
 pub const NAVIGATION_WIDTH: Pixels = px(184.);
+const JUST_AFTER: Duration = Duration::from_millis(10);
 const CLEAR_CLIPBOARD_AFTER: Duration = Duration::from_secs(30);
 
 pub enum Screen {
@@ -112,7 +113,7 @@ impl PassLocker {
 
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor().timer(until_next_second()).await;
                 if this
                     .update_in(cx, |this, window, cx| this.tick(window, cx))
                     .is_err()
@@ -632,6 +633,14 @@ impl Render for PassLocker {
             .child(TitleBar::new().child(div().text_sm().child("PassLocker")))
             .child(content)
     }
+}
+
+fn until_next_second() -> Duration {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let into_second = Duration::from_nanos(since_epoch.subsec_nanos().into());
+    Duration::from_secs(1) - into_second + JUST_AFTER
 }
 
 fn nav_content(icon: IconName, label: String) -> Div {
