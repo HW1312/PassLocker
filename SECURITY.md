@@ -17,5 +17,6 @@ against", for example:
 - secrets ending up unencrypted in files, logs or the clipboard history
 - losing data while saving, restoring or importing
 - release files that were not built from the published source code
+- getting PassLocker to install an update that is not from this repository
 
 Known limits, such as malware with admin rights, are listed in the README.

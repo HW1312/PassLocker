@@ -5205,7 +5205,7 @@ dependencies = [
 
 [[package]]
 name = "passlocker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "image",
@@ -5213,6 +5213,8 @@ dependencies = [
  "raw-window-handle",
  "rusqlite",
  "serde_json",
+ "sha2",
+ "tempfile",
  "vault-core",
  "windows 0.62.2",
  "winresource",
@@ -7771,7 +7773,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",

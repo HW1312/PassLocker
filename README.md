@@ -1,7 +1,8 @@
 # PassLocker
 
-A password manager for Windows that works completely offline. No account, no
-server, no telemetry. Written in Rust, with a user interface built on
+A password manager for Windows that works offline. No account, no server, no
+telemetry. The only connection it can make is the optional check for updates.
+Written in Rust, with a user interface built on
 [GPUI](https://gpui.rs).
 
 > **Not independently audited.** PassLocker uses well-established crypto
@@ -22,29 +23,42 @@ server, no telemetry. Written in Rust, with a user interface built on
 - Website icons without a download: they come from the local icon stores of
   Chrome, Edge and Brave
 - Recovery key and the last 10 backups, all encrypted
+- Updates from GitHub, installed with one click. The daily check is off
+  until you allow it
 
-Not included yet: autofill, a mobile app, sync, automatic updates.
+Not included yet: autofill, a mobile app, sync.
 
 ## Installing
 
-Releases contain a zip file with `passlocker.exe` and `install.ps1`. Unpack it
-and run:
+Download `PassLocker-Setup.exe` from the
+[latest release](https://github.com/HW1312/PassLocker/releases/latest) and open
+it. Windows may warn about an unknown publisher, because the file has no paid
+certificate from Microsoft's program; you can check it yourself, see below.
 
-```powershell
-pwsh -ExecutionPolicy Bypass -File install.ps1
-```
-
-This installs PassLocker to `C:\Program Files\PassLocker` and adds it to the
-start menu. `install.ps1 -Uninstall` removes it again. Both ask for admin
-rights: that way, malware without admin rights cannot replace the app with a
-fake. Your vault is never touched.
+PassLocker is installed to `C:\Program Files\PassLocker` and added to the start
+menu. You can remove it in the Windows settings under "Installed apps". Both ask
+for admin rights: that way, malware without admin rights cannot replace the app
+with a fake. Your vault is never touched.
 
 Every release is built by GitHub Actions from the public source code. You can
 check that yourself with the [GitHub CLI](https://cli.github.com):
 
 ```powershell
-gh attestation verify <zip file> --repo HW1312/PassLocker
+gh attestation verify PassLocker-Setup.exe --repo HW1312/PassLocker
 ```
+
+## Updates
+
+After unlocking for the first time, PassLocker asks whether it may check for
+updates once a day. It then asks GitHub for the latest version; GitHub sees your
+IP address, but nothing from your vault. You can also check by hand in the
+settings.
+
+Nothing is installed without your click. The part with admin rights gets the
+checksum of the newest version directly from GitHub over an encrypted
+connection, installs only that exact file and never goes back to an older
+version. If the new version does not start, the old one is restored. There is no
+separate signature, so updates are as trustworthy as this GitHub account.
 
 ## Building
 
@@ -57,7 +71,7 @@ cargo build --release -p passlocker
 .\target\release\passlocker.exe
 ```
 
-`scripts\install.ps1` installs your own release build in the same way.
+To install your own build: `.\target\release\passlocker.exe --setup`
 
 To try things out with a separate vault: `passlocker.exe --data-dir C:\path`.
 

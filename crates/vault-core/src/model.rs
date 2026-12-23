@@ -180,6 +180,8 @@ pub struct VaultData {
     auto_lock_minutes: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_screenshots: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_updates: Option<bool>,
 }
 
 impl VaultData {
@@ -337,6 +339,7 @@ mod tests {
         let mut data: VaultData = serde_json::from_str(r#"{"entries":[]}"#).unwrap();
         assert_eq!(data.auto_lock_minutes(), 5);
         assert!(!data.allow_screenshots);
+        assert_eq!(data.check_updates, None);
         data.set_auto_lock_minutes(30);
         let json = serde_json::to_string(&data).unwrap();
         let mut data: VaultData = serde_json::from_str(&json).unwrap();

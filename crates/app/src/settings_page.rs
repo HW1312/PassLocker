@@ -235,10 +235,7 @@ impl PassLocker {
                             )
                         })),
                 )
-                .child(hint(
-                    concat!("PassLocker ", env!("CARGO_PKG_VERSION")),
-                    cx,
-                )),
+                .child(self.updates_card(main, cx))
         )
     }
 }

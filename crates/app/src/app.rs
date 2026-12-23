@@ -28,6 +28,7 @@ use crate::{
     import_page::ImportState,
     platform::{self, ClipboardTicket},
     settings_page::SettingsState,
+    updates::Updates,
     widgets::text_input,
 };
 
@@ -82,6 +83,7 @@ pub struct PassLocker {
     pub browsers: Vec<Browser>,
     pub export_watch: Option<ExportWatch>,
     pub leftover: Option<PathBuf>,
+    pub updates: Updates,
     capture_blocked: bool,
     last_activity: Instant,
     clipboard: Option<(ClipboardTicket, Instant)>,
@@ -134,6 +136,7 @@ impl PassLocker {
             browsers: browsers::detect(),
             export_watch: None,
             leftover: None,
+            updates: Updates::default(),
             capture_blocked: true,
             last_activity: Instant::now(),
             clipboard: None,
@@ -191,6 +194,7 @@ impl PassLocker {
         self.load_test_import(window, cx);
         self.last_activity = Instant::now();
         window.focus(&self.focus, cx);
+        self.ask_about_updates(window, cx);
         cx.notify();
     }
 
@@ -358,6 +362,7 @@ impl PassLocker {
                 cx.notify();
             }
             self.poll_export(window, cx);
+            self.check_updates_if_due(window, cx);
         }
     }
 
@@ -382,6 +387,9 @@ impl PassLocker {
     }
 
     fn navigation(&self, main: &Main, cx: &mut Context<Self>) -> impl IntoElement {
+        let update = self
+            .update_button("nav-update", cx)
+            .map(|button| button.w_full().mb_1());
         let trashed = main.vault.data.trashed().count();
         let item = |id: &'static str, icon: IconName, label: String, section: Section| {
             Button::new(id)
@@ -494,6 +502,7 @@ impl PassLocker {
                 Section::Trash,
             ))
             .child(div().flex_1())
+            .children(update)
             .child(item(
                 "nav-settings",
                 IconName::Settings,

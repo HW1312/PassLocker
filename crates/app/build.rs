@@ -7,5 +7,6 @@ fn main() {
             .set("FileDescription", "PassLocker")
             .compile()
             .expect("Embed icon and version info");
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
 }

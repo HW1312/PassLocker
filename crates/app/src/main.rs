@@ -8,14 +8,19 @@ mod entries;
 mod favicons;
 mod gate;
 mod generator_page;
+mod http;
 mod import_page;
+mod installer;
 mod platform;
 mod secrets;
 mod settings_page;
+mod setup_window;
 mod theme;
+mod update;
+mod updates;
 mod widgets;
 
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use gpui_kit::{
     component::{Theme, TitleBar},
@@ -24,27 +29,87 @@ use gpui_kit::{
 };
 
 use app::{CloseModal, FocusSearch, LockNow, NewEntry, PassLocker};
+use setup_window::{Job, SetupWindow};
 
-fn data_dir() -> Option<PathBuf> {
-    let mut arguments = std::env::args_os().skip(1);
+const SETUP_NAME: &str = "passlocker-setup";
+
+struct Launch {
+    directory: Option<PathBuf>,
+    memory_protected: bool,
+}
+
+impl Global for Launch {}
+
+fn data_dir(arguments: &[OsString]) -> Option<PathBuf> {
     if arguments
-        .next()
+        .first()
         .is_some_and(|argument| argument == "--data-dir")
     {
-        return arguments.next().map(PathBuf::from);
+        return arguments.get(1).map(PathBuf::from);
     }
     std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("PassLocker"))
 }
 
-fn main() {
-    let process = platform::protect_process();
-    let directory = data_dir();
+fn setup_job(arguments: &[OsString]) -> Option<Job> {
+    let named_setup = || {
+        let program = std::env::current_exe().ok()?;
+        let name = program.file_stem()?.to_string_lossy().to_lowercase();
+        Some(name.starts_with(SETUP_NAME))
+    };
+    match arguments.first().and_then(|argument| argument.to_str()) {
+        Some("--setup") => Some(Job::Install),
+        Some("--uninstall") => Some(Job::Uninstall),
+        None if named_setup() == Some(true) => Some(Job::Install),
+        _ => None,
+    }
+}
+
+pub fn open_app(cx: &mut App) -> Task<Result<()>> {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(1080.), px(720.)), cx)),
+        window_min_size: Some(size(px(860.), px(560.))),
+        ..TitleBar::window_options()
+    };
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title("PassLocker");
+        let screen = platform::set_capture_blocked(&*window, true);
+        let launch = cx.global::<Launch>();
+        let mut missing = Vec::new();
+        if !launch.memory_protected {
+            missing.push("other programs reading its memory");
+        }
+        if screen.is_err() {
+            missing.push("screenshots");
+        }
+        let notice = (!missing.is_empty()).then(|| {
+            format!(
+                "Protection against {} could not be turned on.",
+                missing.join(" and ")
+            )
+        });
+        let directory = launch.directory.clone();
+        cx.new(|cx| PassLocker::new(directory, notice, window, cx))
+    });
+    cx.spawn(async move |_| opened.await.map(|_| ()))
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(result) = installer::run_task(&arguments) {
+        return result;
+    }
+    let launch = Launch {
+        memory_protected: platform::protect_process().is_ok(),
+        directory: data_dir(&arguments),
+    };
+    let job = setup_job(&arguments);
     gpui_kit::application()
         .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::apply(cx);
             Theme::global_mut(cx).notification.placement = Anchor::BottomRight;
+            cx.set_global(launch);
             cx.bind_keys([
                 KeyBinding::new("ctrl-l", LockNow, None),
                 KeyBinding::new("ctrl-f", FocusSearch, None),
@@ -57,31 +122,12 @@ fn main() {
                 }
             })
             .detach();
-
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1080.), px(720.)), cx)),
-                window_min_size: Some(size(px(860.), px(560.))),
-                ..TitleBar::window_options()
-            };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                window.set_window_title("PassLocker");
-                let screen = platform::set_capture_blocked(&*window, true);
-                let mut missing = Vec::new();
-                if process.is_err() {
-                    missing.push("other programs reading its memory");
-                }
-                if screen.is_err() {
-                    missing.push("screenshots");
-                }
-                let notice = (!missing.is_empty()).then(|| {
-                    format!(
-                        "Protection against {} could not be turned on.",
-                        missing.join(" and ")
-                    )
-                });
-                cx.new(|cx| PassLocker::new(directory, notice, window, cx))
-            })
+            match job {
+                Some(job) => SetupWindow::open(job, cx),
+                None => open_app(cx),
+            }
             .detach();
             cx.activate(true);
         });
+    ExitCode::SUCCESS
 }

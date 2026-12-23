@@ -32,20 +32,19 @@ jobs:
 
       - name: Package
         run: |
-          $name = "PassLocker-$env:GITHUB_REF_NAME-windows-x64"
-          New-Item -ItemType Directory dist, $name | Out-Null
-          Copy-Item target/release/passlocker.exe, scripts/install.ps1, README.md, LICENSE, THIRD-PARTY.md $name
-          Compress-Archive "$name/*" "dist/$name.zip"
-          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Set-Content dist/SHA256SUMS
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/passlocker.exe dist/PassLocker-Setup.exe
+          Copy-Item LICENSE, THIRD-PARTY.md dist
+          $hash = (Get-FileHash dist/PassLocker-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$($env:GITHUB_REF_NAME.Substring(1)) $hash" | Set-Content dist/update.txt
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.zip
+          subject-path: dist/PassLocker-Setup.exe
 
-      - name: Create the draft release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist).FullName --draft --verify-tag --generate-notes --repo $env:GITHUB_REPOSITORY
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist).FullName --latest --verify-tag --generate-notes --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Creating the release failed.' }

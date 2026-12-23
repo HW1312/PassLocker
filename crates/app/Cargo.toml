@@ -17,15 +17,20 @@ jiff = "1"
 raw-window-handle = "0.6"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "serialize"] }
 serde_json = "1"
+sha2 = "0.11"
 vault-core = { path = "../vault-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
@@ -33,6 +38,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = [

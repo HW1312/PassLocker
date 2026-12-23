@@ -9,7 +9,10 @@ use std::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::{ERROR_SUCCESS, GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LocalFree},
+        Foundation::{
+            CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GlobalFree, HANDLE,
+            HGLOBAL, HLOCAL, HWND, LocalFree,
+        },
         Graphics::Gdi::{
             BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
         },
@@ -19,32 +22,50 @@ use windows::{
             },
             DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetKernelObjectSecurity,
         },
+        Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW},
         System::{
-            Com::CoTaskMemFree,
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize, IPersistFile,
+            },
             DataExchange::{
                 CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
                 RegisterClipboardFormatW, SetClipboardData,
             },
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+            Registry::{
+                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+                RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
+            },
             RemoteDesktop::{
                 WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
                 WTSQuerySessionInformationW, WTSSessionInfoEx,
             },
-            Threading::GetCurrentProcess,
+            Threading::{
+                GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, INFINITE, OpenProcess,
+                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                WaitForSingleObject,
+            },
         },
         UI::{
             Shell::{
-                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, KF_FLAG_DEFAULT,
-                SHDefExtractIconW, SHGetKnownFolderPath,
+                FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+                FOLDERID_ProgramFiles, IShellLinkW, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC,
+                SEE_MASK_NOCLOSEPROCESS, SHDefExtractIconW, SHELLEXECUTEINFOW,
+                SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
             },
             WindowsAndMessaging::{
-                DestroyIcon, GetIconInfo, HICON, ICONINFO, SetWindowDisplayAffinity,
+                DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, SetWindowDisplayAffinity,
                 WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
             },
         },
     },
-    core::{PCWSTR, PWSTR, Result, w},
+    core::{GUID, Interface, PCWSTR, PWSTR, Result, w},
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -199,7 +220,7 @@ pub fn session_is_locked() -> bool {
     }
 }
 
-fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
@@ -234,16 +255,192 @@ pub fn app_path(program: &str) -> Option<PathBuf> {
         })
 }
 
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    // SAFETY: Windows allocates the path; it is freed exactly once.
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let folder = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Some(folder)
+    }
+}
+
 pub fn export_folders() -> Vec<PathBuf> {
     [&FOLDERID_Downloads, &FOLDERID_Desktop, &FOLDERID_Documents]
         .into_iter()
-        .filter_map(|id| unsafe {
-            let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
-            let folder = PathBuf::from(OsString::from_wide(path.as_wide()));
-            CoTaskMemFree(Some(path.0.cast()));
-            Some(folder)
-        })
+        .filter_map(known_folder)
         .collect()
+}
+
+pub fn program_files() -> Option<PathBuf> {
+    known_folder(&FOLDERID_ProgramFiles)
+}
+
+pub fn start_menu() -> Option<PathBuf> {
+    known_folder(&FOLDERID_CommonPrograms)
+}
+
+pub fn load_system_libraries_only() {
+    // SAFETY: Only sets a flag for libraries loaded later.
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
+pub fn run_as_admin(program: &Path, arguments: &str) -> Result<Option<u32>> {
+    let (file, parameters) = (wide(program), wide(arguments));
+    let verb = if cfg!(feature = "ui-driver") {
+        w!("open")
+    } else {
+        w!("runas")
+    };
+    let mut call = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: verb,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: The strings outlive the call, and the process handle is closed exactly once.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let started = ShellExecuteExW(&mut call);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        match started {
+            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            started => started?,
+        }
+        let mut code = 0;
+        WaitForSingleObject(call.hProcess, INFINITE);
+        let read = GetExitCodeProcess(call.hProcess, &mut code);
+        let _ = CloseHandle(call.hProcess);
+        read.map(|()| Some(code))
+    }
+}
+
+pub fn runs_elsewhere(program: &Path) -> bool {
+    let program = program.to_string_lossy().to_lowercase();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `entry` and `length` state their real sizes, and every handle is closed exactly once.
+    unsafe {
+        let Ok(processes) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut found = false;
+        let mut more = Process32FirstW(processes, &mut entry).is_ok();
+        while more && !found {
+            let id = entry.th32ProcessID;
+            if id != GetCurrentProcessId()
+                && let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id)
+            {
+                let mut buffer = [0u16; 1024];
+                let mut length = buffer.len() as u32;
+                let path = PWSTR(buffer.as_mut_ptr());
+                if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path, &mut length)
+                    .is_ok()
+                {
+                    let path = String::from_utf16_lossy(&buffer[..length as usize]);
+                    found = path.to_lowercase() == program;
+                }
+                let _ = CloseHandle(process);
+            }
+            more = Process32NextW(processes, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(processes);
+        found
+    }
+}
+
+pub fn create_shortcut(shortcut: &Path, program: &Path) -> Result<()> {
+    let (shortcut, target) = (wide(shortcut), wide(program));
+    let folder = wide(program.parent().unwrap_or(program));
+    // SAFETY: The strings outlive the calls, and COM is released after the last object.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let save = || -> Result<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(PCWSTR(target.as_ptr()))?;
+            link.SetWorkingDirectory(PCWSTR(folder.as_ptr()))?;
+            link.SetDescription(w!("PassLocker"))?;
+            link.cast::<IPersistFile>()?
+                .Save(PCWSTR(shortcut.as_ptr()), true)
+        };
+        let saved = save();
+        CoUninitialize();
+        saved
+    }
+}
+
+const UNINSTALLER: (HKEY, PCWSTR) = if cfg!(feature = "ui-driver") {
+    (HKEY_CURRENT_USER, w!(r"Software\PassLocker-Test"))
+} else {
+    (
+        HKEY_LOCAL_MACHINE,
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PassLocker"),
+    )
+};
+
+pub fn register_uninstaller(program: &Path, version: &str) -> Result<()> {
+    let folder = program.parent().unwrap_or(program);
+    let texts = [
+        (w!("DisplayName"), "PassLocker".to_owned()),
+        (w!("DisplayVersion"), version.to_owned()),
+        (w!("DisplayIcon"), program.display().to_string()),
+        (w!("Publisher"), "HW1312".to_owned()),
+        (w!("InstallLocation"), folder.display().to_string()),
+        (
+            w!("UninstallString"),
+            format!("\"{}\" --uninstall", program.display()),
+        ),
+    ];
+    let kilobytes = std::fs::metadata(program).map_or(0, |file| file.len() / 1024) as u32;
+    let numbers = [
+        (w!("NoModify"), 1),
+        (w!("NoRepair"), 1),
+        (w!("EstimatedSize"), kilobytes),
+    ];
+    let set = |name: PCWSTR, kind: REG_VALUE_TYPE, data: &[u8]| {
+        let (root, key) = UNINSTALLER;
+        // SAFETY: The length matches the data.
+        unsafe {
+            let data = (data.as_ptr().cast(), data.len() as u32);
+            RegSetKeyValueW(root, key, name, kind.0, Some(data.0), data.1).ok()
+        }
+    };
+    for (name, text) in texts {
+        let bytes: Vec<u8> = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();
+        set(name, REG_SZ, &bytes)?;
+    }
+    for (name, number) in numbers {
+        set(name, REG_DWORD, &u32::to_le_bytes(number))?;
+    }
+    Ok(())
+}
+
+pub fn unregister_uninstaller() -> Result<()> {
+    let (root, key) = UNINSTALLER;
+    // SAFETY: Only removes PassLocker's own key.
+    match unsafe { RegDeleteTreeW(root, key) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        status => status.ok(),
+    }
+}
+
+pub fn delete_on_restart(path: &Path) {
+    let path = wide(path);
+    // SAFETY: The path outlives the call.
+    let _ = unsafe {
+        MoveFileExW(
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    };
 }
 
 pub fn program_icon(program: &Path, size: u32) -> Option<Vec<u8>> {
