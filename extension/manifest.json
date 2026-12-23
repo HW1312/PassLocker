@@ -5,7 +5,7 @@
   "description": "Fills in logins from the PassLocker app on this PC. No account and no server.",
   "homepage_url": "https://github.com/HW1312/PassLocker",
   "minimum_chrome_version": "130",
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwG7mmQg1QOs9Uh/5yp+kENFytNXOLzcgv8plIYwQvFhfIQk/zqprIUb7mVi9W8JGSpyMwlU963Um70eI+itUF3eJckakPUBUQXPYeBMkYDkcn2cT+eM46WDi78wc+bCzLnugcPaBogLJIEYTfmTgnOQQRvnwQ4LzYolX2M/GwWe7MPvDRaf1k3pt8KpoRoMXVptiPE9jA6hlwIQJlSlZ+qoMFMuFy0YU09FN+2rGISBsq9QZs3RZjY7+GgRnhE5A2uX87J3vezwt2UZCiyi5M1t4wJ0UHSc7TLFbAZN+UV5Hgswomavtr+NIWUNyJAfgL6t7mPpns1LNqJxYh4uWIQIDAQAB",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjaVaW/zmAqnA4thiD65HaXTEekElbQBdKpdY0i6iCW1P/GK30zkqTkgIeFiejJhTanXUo7y0irJGIcPPUptIWd4tResXqvFlHPCD3T35So7sgshehVSPaB6lWQJaSuXavP4DGJTd1lq6E8AUprX6c1ZFFXiTU0B18OA0Qd/Q+y5AgM+VQjEIKezo+dJBAxdkj4SXt/qDc9/guRX5kSmtcYhXsJb/sYPMVeDxfNYH1q5ioaJka0iIvN0v2ZM0YBn2IHqnKryKXkl73n2oddT+wbUPkZmBEAD/UQmZ91r9Yp/xEZMhKR3ui2GSf89jvb4Oj2Vx5omA2EVK+IVLEyrD6wIDAQAB",
   "permissions": ["activeTab", "nativeMessaging", "scripting"],
   "optional_host_permissions": ["https://*/*"],
   "background": { "service_worker": "background.js" },

@@ -57,7 +57,9 @@ package. `screenshot-1.png`, `screenshot-2.png` (1280×800) and `promo.png`
 **scripting:**
 
 > Runs the packaged file page.js in the current tab after the user clicked the
-> icon. It finds the login fields and fills in the login the user picked.
+> icon. It finds the login fields and fills in the login the user picked. If the
+> user turned on "Show in login fields", it also registers the packaged files
+> page.js and field.js, which show a small button in login fields.
 
 **nativeMessaging:**
 
@@ -76,32 +78,25 @@ package. `screenshot-1.png`, `screenshot-2.png` (1280×800) and `promo.png`
 
 **Remote code:** No, I am not using remote code.
 
-**Data usage:** tick *Authentication information* and *Web history* (the address
-of the current page is passed to the local app, never off the PC). Tick all
-three certifications.
+**Data usage:** tick *Personally identifiable information* (usernames are often
+email addresses), *Authentication information* and *Web history* (the address of
+the current page is passed to the local app, never off the PC). Tick all three
+certifications.
 
 **Privacy policy:**
 https://github.com/HW1312/PassLocker/blob/main/docs/PRIVACY.md
 
 ## Test instructions
 
-> The extension needs the free, open-source PassLocker app on Windows 10 or 11.
-> No account is needed.
->
-> 1. Download PassLocker-Setup.exe from
->    https://github.com/HW1312/PassLocker/releases/latest and install it.
->    Windows may show "unknown publisher"; choose "More info", "Run anyway".
-> 2. Start PassLocker, choose any master password with at least 12 characters
->    and confirm the recovery key.
-> 3. Click "Add password". Title: Test, website: https://github.com, username:
->    reviewer, password: anything. Save.
-> 4. Open "Settings" and turn on "Allow the browser extension".
-> 5. Open https://github.com/login in Chrome and click the PassLocker icon.
->    Agree to the explanation.
-> 6. PassLocker asks whether Chrome may fill in logins. Click "Allow".
-> 7. Click the icon again and pick "Test". Username and password are filled in.
->
-> 8. Optional: open the popup, turn on "Show in login fields" and confirm. The
->    login fields now show a button that opens the same list.
->
-> Without the app, the extension explains what is missing and links to it.
+At most 500 characters. Leave username and password empty.
+
+```
+No account needed. Requires Windows 10/11.
+1. Install the free app: https://github.com/HW1312/PassLocker/releases/latest
+2. Open it, choose a master password (12+ characters), confirm the recovery key.
+3. Add a password: website https://github.com, any username and password.
+4. Settings: turn on "Allow the browser extension".
+5. Open https://github.com/login, click the extension icon, agree.
+6. Click "Allow" in PassLocker.
+7. Click the icon again and pick the login. It is filled in.
+```

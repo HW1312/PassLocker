@@ -29,7 +29,7 @@ use crate::{
     widgets::{card, hint},
 };
 
-const EXTENSION: &str = "chrome-extension://ajdilggkkgmeoiepdhkadjlkfkeppajh/";
+const EXTENSION: &str = "chrome-extension://kahpjfnhgneofpgjlnpficcgdgefcncd/";
 const HOST: &str = "com.hw1312.passlocker";
 const MANIFEST: &str = "browser-extension.json";
 const REPLY_LIMIT: Duration = Duration::from_secs(5);
