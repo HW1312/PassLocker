@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -8,7 +10,7 @@ use gpui_kit::{
         notification::Notification,
         progress::ProgressCircle,
         scroll::ScrollableElement,
-        v_flex,
+        v_flex, v_virtual_list,
     },
     prelude::*,
     *,
@@ -23,6 +25,7 @@ use vault_core::{
 use crate::{
     app::{Main, NAVIGATION_WIDTH, PassLocker, Screen, Section},
     browsers, drag,
+    groups::{GridRow, Place},
     secrets::{FieldEditor, edit_fields, kind_tile, line_count, read_fields},
     widgets::{
         card, choice, empty_state, heading, hint, labeled, letter_tile, read_secret, row,
@@ -88,6 +91,8 @@ pub struct Editor {
     kind: EntryKind,
     for_code: bool,
     title: Entity<InputState>,
+    pub group: Entity<InputState>,
+    pub environment: Entity<InputState>,
     url: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
@@ -126,6 +131,8 @@ impl Editor {
         let notes = SharedString::from(entry.notes.expose().to_owned());
         Self {
             title,
+            group: text_input("e.g. GitHub or Project 1", &entry.group, window, cx),
+            environment: text_input("e.g. Production", &entry.environment, window, cx),
             url: text_input("https://…", &entry.url, window, cx),
             username: text_input("name@example.com", &entry.username, window, cx),
             password: masked("", &entry.password, window, cx),
@@ -173,6 +180,8 @@ impl Editor {
         let mut entry = self.original.clone();
         entry.title = text(&self.title);
         entry.url = text(&self.url);
+        entry.group = text(&self.group);
+        entry.environment = text(&self.environment);
         entry.username = text(&self.username);
         entry.password = read_secret(&self.password, cx);
         entry.notes = Secret::new(self.notes.read(cx).value().as_ref());
@@ -256,7 +265,10 @@ impl Main {
         } else if self.section == Section::Passwords {
             entries.retain(|entry| is_password(entry));
         } else if self.section == Section::Secrets {
-            entries.retain(|entry| entry.is_secret());
+            entries.retain(|entry| {
+                entry.is_secret() && self.group.as_ref().is_none_or(|name| entry.group == *name)
+            });
+            entries.sort_by_cached_key(|entry| Place::of(entry).sort_key());
         } else if self.section == Section::Authenticator {
             entries.retain(|entry| entry.otp.is_some());
         }
@@ -278,7 +290,16 @@ impl Main {
 
 impl PassLocker {
     pub fn new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_editor(window, cx, |this, window, cx| {
+        let group = self.main().and_then(|main| main.group.clone());
+        let place = Place {
+            group: group.unwrap_or_default(),
+            environment: String::new(),
+        };
+        self.new_secret(place, window, cx);
+    }
+
+    pub fn new_secret(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_editor(window, cx, move |this, window, cx| {
             let Ok(mut entry) = Entry::new("", unix_now()) else {
                 return;
             };
@@ -287,6 +308,8 @@ impl PassLocker {
             let for_secret = main.section == Section::Secrets;
             if for_secret {
                 entry.kind = EntryKind::ApiKey;
+                entry.group.clone_from(&place.group);
+                entry.environment.clone_from(&place.environment);
             }
             entry.sources.extend(main.source.clone());
             let editor = Editor::new(entry, true, for_code, window, cx);
@@ -404,6 +427,7 @@ impl PassLocker {
         });
         if saved.is_some() {
             window.clear_notifications(cx);
+            window.focus(&self.focus, cx);
         }
         if saved.is_some()
             && let Some(main) = self.main()
@@ -411,6 +435,14 @@ impl PassLocker {
             let is_new = main.editor.take().is_some_and(|editor| editor.is_new);
             main.selected = (!is_new).then_some(id);
             main.revealed = None;
+            if main.group.is_some() {
+                main.group = main
+                    .vault
+                    .data
+                    .get(id)
+                    .map(|entry| entry.group.clone())
+                    .filter(|group| !group.is_empty());
+            }
             if main
                 .source
                 .as_ref()
@@ -598,10 +630,10 @@ impl PassLocker {
             .into_any_element();
         }
 
-        let ids: Vec<EntryId> = main.visible(cx).iter().map(|entry| entry.id).collect();
+        let entries = main.visible(cx);
         let title = match &main.source {
             _ if in_trash => "Trash".to_owned(),
-            _ if in_secrets => "Secrets".to_owned(),
+            _ if in_secrets => main.group.clone().unwrap_or_else(|| "Secrets".to_owned()),
             Some(source) => format!("{} – {}", source.browser, source.name),
             None => "Passwords".to_owned(),
         };
@@ -612,7 +644,17 @@ impl PassLocker {
             .pt(PAGE_PADDING)
             .pb_4()
             .child(heading(title).min_w_0().truncate())
-            .child(hint(ids.len().to_string(), cx).flex_1())
+            .child(hint(entries.len().to_string(), cx))
+            .children(main.group.as_ref().map(|_| {
+                Button::new("rename-group")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Pencil)
+                    .accessibility_label("Rename group")
+                    .tooltip("Rename group")
+                    .on_click(cx.listener(|this, _, window, cx| this.rename_group(window, cx)))
+            }))
+            .child(div().flex_1())
             .child(
                 div().w(px(260.)).flex_none().child(
                     Input::new(&main.search)
@@ -638,20 +680,26 @@ impl PassLocker {
             });
 
         let (columns, width) = columns(window, px(190.));
-        let nothing_found = ids.is_empty();
-        let rows: Vec<Vec<EntryId>> = ids.chunks(columns).map(<[_]>::to_vec).collect();
-        let grid = uniform_list(
+        let nothing_found = entries.is_empty();
+        let rows = main.grid_rows(&entries, columns);
+        let sizes = rows
+            .iter()
+            .map(|row| size(px(0.), row.height(CARD_HEIGHT)))
+            .collect();
+        let grid = v_virtual_list(
+            cx.entity(),
             "entry-grid",
-            rows.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            Rc::new(sizes),
+            move |this, range, _, cx| {
                 let Screen::Main(main) = &this.screen else {
                     return Vec::new();
                 };
                 rows.get(range)
                     .unwrap_or_default()
                     .iter()
-                    .map(|ids| {
-                        h_flex()
+                    .map(|row| match row {
+                        GridRow::Heading(place) => this.group_heading(main, place, cx),
+                        GridRow::Cards(ids) => h_flex()
                             .w_full()
                             .h(CARD_HEIGHT + CARD_GAP)
                             .items_start()
@@ -661,9 +709,10 @@ impl PassLocker {
                                 let entry = main.vault.data.get(*id)?;
                                 Some(this.entry_card(main, entry, width, cx))
                             }))
+                            .into_any_element(),
                     })
                     .collect::<Vec<_>>()
-            }),
+            },
         )
         .track_scroll(&main.list_scroll)
         .size_full();
@@ -902,7 +951,7 @@ impl PassLocker {
                 );
             (
                 SharedString::from(editor.name()),
-                self.editor(editor, cx).into_any_element(),
+                self.editor(main, editor, cx).into_any_element(),
                 Some(save),
             )
         } else {
@@ -1065,6 +1114,10 @@ impl PassLocker {
         };
 
         let mut fields = card(cx);
+        let place = Place::of(entry).label();
+        if !place.is_empty() {
+            fields = fields.child(field("Group".into(), text(&place), vec![]));
+        }
         if !entry.username.is_empty() {
             fields = fields.child(field(
                 "Username".into(),
@@ -1319,7 +1372,7 @@ impl PassLocker {
         )
     }
 
-    fn editor(&self, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
+    fn editor(&self, main: &Main, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
         let otp = if editor.otp.is_some() {
             row()
                 .w_full()
@@ -1408,6 +1461,9 @@ impl PassLocker {
                 Input::new(&editor.title).id("edit-title"),
                 cx,
             ))
+            .when(is_secret, |form| {
+                form.child(self.place_inputs(main, editor, cx))
+            })
             .when(!editor.for_code, |form| {
                 form.child(labeled(
                     if is_secret {

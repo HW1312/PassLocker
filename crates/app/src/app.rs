@@ -7,7 +7,8 @@ use std::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Icon, Selectable, Sizable, TitleBar, WindowExt,
+        ActiveTheme, Disableable, Icon, Selectable, Sizable, TitleBar, VirtualListScrollHandle,
+        WindowExt,
         button::{Button, ButtonVariants},
         h_flex,
         input::InputState,
@@ -66,8 +67,9 @@ pub struct Main {
     pub vault: Vault,
     pub section: Section,
     pub source: Option<Source>,
+    pub group: Option<String>,
     pub search: Entity<InputState>,
-    pub list_scroll: UniformListScrollHandle,
+    pub list_scroll: VirtualListScrollHandle,
     pub selected: Option<EntryId>,
     pub revealed: Option<(EntryId, usize)>,
     pub editor: Option<Editor>,
@@ -227,6 +229,7 @@ impl PassLocker {
                 Section::Passwords
             },
             source: None,
+            group: None,
             selected: None,
             revealed: None,
             editor: None,
@@ -234,7 +237,7 @@ impl PassLocker {
             import: ImportState::default(),
             settings: SettingsState::new(window, cx),
             search,
-            list_scroll: UniformListScrollHandle::new(),
+            list_scroll: VirtualListScrollHandle::new(),
             icons: Icons::new(),
             icon_hosts: HashSet::new(),
             _search: [search_changed, search_enter],
@@ -266,6 +269,9 @@ impl PassLocker {
             return None;
         };
         let result = main.vault.commit(store, change);
+        let groups = main.vault.data.groups();
+        main.group
+            .take_if(|shown| !groups.iter().any(|(name, _)| name == shown));
         self.sync_capture(window, cx);
         self.load_icons(cx);
         cx.notify();
@@ -424,10 +430,26 @@ impl PassLocker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show(section, source, None, window, cx);
+    }
+
+    pub fn go_to_group(&mut self, group: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Section::Secrets, None, Some(group), window, cx);
+    }
+
+    fn show(
+        &mut self,
+        section: Section,
+        source: Option<Source>,
+        group: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.leave_editor(window, cx, move |this, window, cx| {
             if let Some(main) = this.main() {
                 main.section = section;
                 main.source = source.clone();
+                main.group = group.clone();
                 main.selected = None;
                 main.revealed = None;
                 main.search
@@ -446,9 +468,10 @@ impl PassLocker {
             Button::new(id)
                 .ghost()
                 .w_full()
+                .flex_none()
                 .accessibility_label(label.clone())
                 .child(nav_content(icon, label))
-                .selected(main.section == section && main.source.is_none())
+                .selected(main.section == section && main.source.is_none() && main.group.is_none())
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.go_to(section, None, window, cx)),
                 )
@@ -469,48 +492,45 @@ impl PassLocker {
             .w_full()
             .accessibility_label(label.clone())
             .tooltip(label)
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .pl_4()
-                    .child(browsers::icon(&self.browsers, &source.browser, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(source.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(count.to_string()),
-                    ),
-            )
+            .child(sub_item(
+                browsers::icon(&self.browsers, &source.browser, cx),
+                source.name.clone(),
+                count,
+                cx,
+            ))
             .selected(main.section == Section::Passwords && active)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.go_to(Section::Passwords, Some(source.clone()), window, cx)
             }))
         });
-        let sources = v_flex()
-            .id("sources")
+        let sources = v_flex().w_full().flex_none().gap_1().children(sources);
+        let groups = main.vault.data.groups();
+        let has_groups = !groups.is_empty();
+        let groups = groups.into_iter().map(|(group, count)| {
+            Button::new(SharedString::from(format!("group-nav-{group}")))
+                .ghost()
+                .w_full()
+                .accessibility_label(group.clone())
+                .tooltip(group.clone())
+                .child(sub_item(
+                    Icon::new(IconName::Folder).size_4(),
+                    group.clone(),
+                    count,
+                    cx,
+                ))
+                .selected(main.section == Section::Secrets && main.group.as_ref() == Some(&group))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.go_to_group(group.clone(), window, cx)
+                }))
+        });
+        let groups = v_flex().w_full().flex_none().gap_1().children(groups);
+        let pages = v_flex()
+            .id("pages")
             .w_full()
-            .gap_1()
+            .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .children(sources);
-        v_flex()
-            .w(NAVIGATION_WIDTH)
-            .h_full()
-            .flex_none()
-            .p_2()
             .gap_1()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
+            .overflow_y_scroll()
             .child(item(
                 "nav-passwords",
                 IconName::KeyRound,
@@ -530,6 +550,7 @@ impl PassLocker {
                 "Secrets".into(),
                 Section::Secrets,
             ))
+            .when(has_groups, |nav| nav.child(groups))
             .child(item(
                 "nav-generator",
                 IconName::Dices,
@@ -551,8 +572,17 @@ impl PassLocker {
                     format!("Trash ({trashed})")
                 },
                 Section::Trash,
-            ))
-            .child(div().flex_1())
+            ));
+        v_flex()
+            .w(NAVIGATION_WIDTH)
+            .h_full()
+            .flex_none()
+            .p_2()
+            .gap_1()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .child(pages)
             .children(update)
             .child(item(
                 "nav-settings",
@@ -649,6 +679,22 @@ fn nav_content(icon: IconName, label: String) -> Div {
         .gap_2()
         .child(Icon::new(icon).size_4())
         .child(label)
+}
+
+fn sub_item(icon: impl IntoElement, name: String, count: usize, cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .gap_2()
+        .pl_4()
+        .child(icon)
+        .child(div().flex_1().min_w_0().truncate().child(name))
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(count.to_string()),
+        )
 }
 
 pub fn submit_button(id: &'static str, label: &'static str, busy: bool) -> Button {

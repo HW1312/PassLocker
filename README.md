@@ -15,7 +15,9 @@ Written in Rust, with a user interface built on
 - Authenticator with all one-time codes (TOTP) in one place, from a secret, an
   `otpauth://` link or a QR image, including exports from Google Authenticator
 - Secrets for developers: API keys, tokens, OAuth clients, SSH keys, `.env`
-  files, database and server logins, recovery codes, plus your own fields
+  files, database and server logins, recovery codes, plus your own fields.
+  Sort them into groups such as “GitHub” or “Project 1”, and those into
+  environments such as production and staging
 - Generator for passwords and passphrases
 - Import from Chrome, Edge and Brave: PassLocker lists all browser profiles,
   opens the one you pick and imports the export as soon as it is saved.

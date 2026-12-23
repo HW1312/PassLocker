@@ -117,6 +117,10 @@ pub struct Entry {
     pub fields: Vec<Field>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment: String,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,6 +140,8 @@ impl Entry {
             otp: None,
             fields: Vec::new(),
             sources: Vec::new(),
+            group: String::new(),
+            environment: String::new(),
             created_at: now,
             updated_at: now,
             deleted_at: None,
@@ -157,9 +163,15 @@ impl Entry {
     }
 
     fn matches(&self, needle_lowercase: &str) -> bool {
-        [&self.title, &self.url, &self.username]
-            .iter()
-            .any(|field| field.to_lowercase().contains(needle_lowercase))
+        [
+            &self.title,
+            &self.url,
+            &self.username,
+            &self.group,
+            &self.environment,
+        ]
+        .iter()
+        .any(|field| field.to_lowercase().contains(needle_lowercase))
             || (self.is_secret() && self.kind.label().to_lowercase().contains(needle_lowercase))
             || self.fields.iter().any(|field| {
                 field.kind == FieldKind::Text
@@ -243,6 +255,37 @@ impl VaultData {
         found
     }
 
+    pub fn groups(&self) -> Vec<(String, usize)> {
+        let mut found: Vec<(String, usize)> = Vec::new();
+        for entry in self.active().filter(|entry| !entry.group.is_empty()) {
+            match found.iter_mut().find(|(name, _)| *name == entry.group) {
+                Some((_, count)) => *count += 1,
+                None => found.push((entry.group.clone(), 1)),
+            }
+        }
+        found.sort_by_cached_key(|(name, _)| name.to_lowercase());
+        found
+    }
+
+    pub fn rename_group(&mut self, from: &str, to: &str, now: u64) -> String {
+        let to = self.known_group(to, |entry| entry.group != from);
+        for entry in self.entries.iter_mut().filter(|entry| entry.group == from) {
+            entry.group.clone_from(&to);
+            entry.updated_at = now;
+        }
+        to
+    }
+
+    fn known_group(&self, name: &str, counts: impl Fn(&Entry) -> bool) -> String {
+        let name = name.trim();
+        self.entries
+            .iter()
+            .filter(|entry| counts(entry))
+            .find(|entry| entry.group.to_lowercase() == name.to_lowercase())
+            .map_or(name, |entry| &entry.group)
+            .to_owned()
+    }
+
     pub(crate) fn add_source(&mut self, id: EntryId, source: &Source) -> Result<()> {
         let entry = self.get_mut(id)?;
         if !entry.is_from(source) {
@@ -261,6 +304,7 @@ impl VaultData {
 
     pub fn upsert(&mut self, mut entry: Entry, now: u64) {
         entry.updated_at = now;
+        entry.group = self.known_group(&entry.group, |other| other.id != entry.id);
         match self
             .entries
             .iter_mut()
@@ -332,6 +376,38 @@ mod tests {
         assert_eq!(data.search("oauth", false).len(), 1);
         assert!(data.search("hush", false).is_empty());
         assert!(data.search("line one", false).is_empty());
+    }
+
+    #[test]
+    fn groups_are_counted_searched_and_renamed() {
+        let mut data = VaultData::default();
+        for (title, group, environment) in [
+            ("Deploy key", "GitHub", ""),
+            ("Actions token", "github ", ""),
+            ("Database", "Project 1", "Staging"),
+            ("Loose", "", ""),
+        ] {
+            let mut entry = Entry::new(title, 1).unwrap();
+            assert!(!serde_json::to_string(&entry).unwrap().contains("group"));
+            entry.kind = EntryKind::ApiKey;
+            entry.group = group.into();
+            entry.environment = environment.into();
+            data.upsert(entry, 1);
+        }
+        let json = serde_json::to_string(&data).unwrap();
+        assert_eq!(serde_json::from_str::<VaultData>(&json).unwrap(), data);
+        let groups = |data: &VaultData| data.groups();
+        assert_eq!(
+            groups(&data),
+            [("GitHub".to_owned(), 2), ("Project 1".to_owned(), 1)]
+        );
+        assert_eq!(data.search("staging", false).len(), 1);
+        assert_eq!(data.search("github", false).len(), 2);
+
+        assert_eq!(data.rename_group("GitHub", "GITHUB", 2), "GITHUB");
+        assert_eq!(data.rename_group("Project 1", "github", 2), "GITHUB");
+        assert_eq!(groups(&data), [("GITHUB".to_owned(), 3)]);
+        assert_eq!(data.search("loose", false)[0].group, "");
     }
 
     #[test]

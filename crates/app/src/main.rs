@@ -9,6 +9,7 @@ mod entries;
 mod favicons;
 mod gate;
 mod generator_page;
+mod groups;
 mod http;
 mod import_page;
 mod installer;
