@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use gpui_kit::{
     assets::IconName,
     component::{
-        Disableable, Icon, StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -20,6 +20,8 @@ use vault_core::{Error, KdfParams, RecoveryKey, Secret, Vault, VaultStore, store
 use crate::{
     app::{PassLocker, Screen, submit_button},
     assets::LOGO,
+    dial::Dial,
+    key::{self, key},
     widgets::{card, error_line, heading, hint, labeled, password_input, read_secret, row},
 };
 
@@ -39,7 +41,9 @@ pub struct Unlock {
     error: Option<String>,
     damaged: bool,
     notice: Option<String>,
+    dial: Dial,
     _enter: [Subscription; 2],
+    _typing: [Subscription; 2],
 }
 
 pub struct NewPassword {
@@ -84,6 +88,7 @@ impl Unlock {
             on_enter(&password, window, cx, PassLocker::unlock),
             on_enter(&recovery, window, cx, PassLocker::unlock),
         ];
+        let typing = [&password, &recovery].map(|input| on_typing(input, cx));
         password.update(cx, |input, cx| input.focus(window, cx));
         Self {
             password,
@@ -93,8 +98,24 @@ impl Unlock {
             error: None,
             damaged: false,
             notice,
+            dial: Dial::new(),
             _enter: enter,
+            _typing: typing,
         }
+    }
+}
+
+impl Unlock {
+    fn input(&self) -> &Entity<InputState> {
+        if self.use_recovery {
+            &self.recovery
+        } else {
+            &self.password
+        }
+    }
+
+    fn typed(&self, cx: &App) -> usize {
+        read_secret(self.input(), cx).expose().chars().count()
     }
 }
 
@@ -132,6 +153,19 @@ pub fn on_enter(
             }
         },
     )
+}
+
+fn on_typing(input: &Entity<InputState>, cx: &mut Context<PassLocker>) -> Subscription {
+    cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+        if let (Screen::Unlock(unlock), InputEvent::Change) = (&mut this.screen, event)
+            && !unlock.busy
+        {
+            let typed = unlock.typed(cx);
+            unlock.dial.show_length(typed);
+            unlock.error = None;
+            cx.notify();
+        }
+    })
 }
 
 pub fn format_stamp(path: &std::path::Path) -> String {
@@ -221,14 +255,7 @@ impl PassLocker {
         }
         cx.notify();
         let use_recovery = unlock.use_recovery;
-        let credential = read_secret(
-            if use_recovery {
-                &unlock.recovery
-            } else {
-                &unlock.password
-            },
-            cx,
-        );
+        let credential = read_secret(unlock.input(), cx);
         let file = match store.read() {
             Ok(file) => file,
             Err(error) => {
@@ -238,6 +265,7 @@ impl PassLocker {
         };
         unlock.busy = true;
         unlock.error = None;
+        unlock.dial.spin();
         let work = cx.background_spawn(async move {
             if use_recovery {
                 RecoveryKey::from_text(credential.expose())
@@ -259,6 +287,7 @@ impl PassLocker {
                             repeat: password_input("Once more", window, cx),
                             error: None,
                         });
+                        this.sync_capture(window, cx);
                     }
                     Ok(vault) => this.open_main(vault, window, cx),
                     Err(error) => {
@@ -266,12 +295,10 @@ impl PassLocker {
                             unlock.busy = false;
                             unlock.damaged = matches!(error, Error::Damaged | Error::NotAVault);
                             unlock.error = Some(error.to_string());
-                            let input = if use_recovery {
-                                &unlock.recovery
-                            } else {
-                                &unlock.password
-                            };
-                            input.update(cx, |input, cx| input.focus(window, cx));
+                            unlock.dial.refuse(unlock.typed(cx));
+                            unlock
+                                .input()
+                                .update(cx, |input, cx| input.focus(window, cx));
                         }
                     }
                 }
@@ -360,8 +387,166 @@ impl PassLocker {
         }
     }
 
-    pub fn gate(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let form = v_flex().w(px(420.)).gap_4();
+    fn key_field(&self, unlock: &Unlock, window: &Window, cx: &mut Context<Self>) -> Div {
+        let (id, label) = if unlock.use_recovery {
+            ("recovery", "Recovery key")
+        } else {
+            ("password", "Master password")
+        };
+        let theme = cx.theme();
+        let typed = unlock.typed(cx);
+        let still = cx.reduce_motion();
+        let teeth = if still {
+            typed as f32
+        } else {
+            unlock.dial.shown_length(typed)
+        };
+        let focused = unlock.input().focus_handle(cx).is_focused(window);
+        let ready = teeth.min(1.);
+        let accent = if unlock.error.is_some() {
+            theme.danger
+        } else {
+            theme.link
+        };
+        let look = key::Look {
+            teeth,
+            trying: unlock.dial.trying().filter(|_| !still),
+            outline: if focused || unlock.error.is_some() {
+                accent
+            } else {
+                theme.border
+            },
+            fill: theme.group_box,
+            tooth: accent,
+        };
+        let blue = |color: Hsla| theme.border.blend(color.opacity(ready));
+        let disc = blue(theme.primary);
+        let button = ButtonCustomVariant::new(cx)
+            .hover(blue(theme.primary_hover))
+            .active(blue(theme.primary_active))
+            .foreground(
+                theme
+                    .muted_foreground
+                    .blend(theme.primary_foreground.opacity(ready)),
+            );
+        div()
+            .relative()
+            .left(if still { px(0.) } else { unlock.dial.shake() })
+            .w(key::WIDTH)
+            .h(key::HEIGHT)
+            .child(key(look))
+            .child(
+                h_flex()
+                    .absolute()
+                    .left_1()
+                    .top(key::SHAFT_TOP)
+                    .h(key::SHAFT)
+                    .w(key::WIDTH - key::HEAD)
+                    .child(
+                        Input::new(unlock.input())
+                            .id(id)
+                            .aria_label(label)
+                            .large()
+                            .appearance(false)
+                            .mask_toggle(),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .size(key::HEAD)
+                    .justify_center()
+                    .child(
+                        div().rounded_full().bg(disc).child(
+                            Button::new("unlock")
+                                .custom(button)
+                                .large()
+                                .rounded(px(23.))
+                                .size(px(46.))
+                                .icon(IconName::ArrowRight)
+                                .accessibility_label("Unlock")
+                                .loading(unlock.busy)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.unlock(window, cx)),
+                                ),
+                        ),
+                    ),
+            )
+    }
+
+    fn unlock_form(&self, unlock: &Unlock, window: &Window, cx: &mut Context<Self>) -> Div {
+        let status = match &unlock.error {
+            Some(error) => div().text_color(cx.theme().danger).child(error.clone()),
+            None => div()
+                .text_color(cx.theme().muted_foreground)
+                .child(if unlock.busy {
+                    "Unlocking …"
+                } else {
+                    "Your vault is locked"
+                }),
+        };
+        v_flex()
+            .w(key::WIDTH)
+            .items_center()
+            .child(unlock.dial.element(unlock.error.is_some(), window, cx))
+            .child(heading("PassLocker").mt_6())
+            .child(status.mt_1().text_sm().text_center())
+            .children(
+                unlock
+                    .notice
+                    .clone()
+                    .map(|notice| card(cx).mt_5().p_3().text_sm().child(notice)),
+            )
+            .child(self.key_field(unlock, window, cx).mt_4())
+            .child(
+                Button::new("toggle-recovery")
+                    .ghost()
+                    .small()
+                    .mt_3()
+                    .text_color(cx.theme().muted_foreground)
+                    .label(if unlock.use_recovery {
+                        "Use master password"
+                    } else {
+                        "Forgot master password?"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Screen::Unlock(unlock) = &mut this.screen
+                            && !unlock.busy
+                        {
+                            unlock.use_recovery = !unlock.use_recovery;
+                            unlock.error = None;
+                            unlock.dial.show_length(unlock.typed(cx));
+                            unlock
+                                .input()
+                                .update(cx, |input, cx| input.focus(window, cx));
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(unlock.damaged, |form| {
+                form.child(
+                    Button::new("show-backups")
+                        .outline()
+                        .mt_3()
+                        .label("Choose a backup")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(store) = &this.store {
+                                this.screen = Screen::BackupPicker(BackupPicker::new(
+                                    store,
+                                    "The vault file cannot be read.",
+                                ));
+                                this.sync_capture(window, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+    }
+
+    pub fn gate(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let form = v_flex().w(key::WIDTH).gap_4();
         let form = match &self.screen {
             Screen::Fatal(message) => form
                 .child(heading("PassLocker cannot start"))
@@ -390,70 +575,7 @@ impl PassLocker {
                     submit_button("create", "Create vault", setup.busy)
                         .on_click(cx.listener(|this, _, window, cx| this.create_vault(window, cx))),
                 ),
-            Screen::Unlock(unlock) => {
-                let input = if unlock.use_recovery {
-                    Input::new(&unlock.recovery)
-                        .id("recovery")
-                        .aria_label("Recovery key")
-                        .mask_toggle()
-                } else {
-                    Input::new(&unlock.password)
-                        .id("password")
-                        .aria_label("Master password")
-                        .mask_toggle()
-                };
-                form.child(brand())
-                    .children(
-                        unlock
-                            .notice
-                            .clone()
-                            .map(|notice| card(cx).p_3().text_sm().child(notice)),
-                    )
-                    .child(input)
-                    .children(error_line(&unlock.error, cx))
-                    .child(
-                        submit_button("unlock", "Unlock", unlock.busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.unlock(window, cx))),
-                    )
-                    .child(
-                        Button::new("toggle-recovery")
-                            .link()
-                            .label(if unlock.use_recovery {
-                                "Unlock with master password"
-                            } else {
-                                "Forgot master password?"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Screen::Unlock(unlock) = &mut this.screen {
-                                    unlock.use_recovery = !unlock.use_recovery;
-                                    unlock.error = None;
-                                    let input = if unlock.use_recovery {
-                                        &unlock.recovery
-                                    } else {
-                                        &unlock.password
-                                    };
-                                    input.update(cx, |input, cx| input.focus(window, cx));
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .when(unlock.damaged, |form| {
-                        form.child(
-                            Button::new("show-backups")
-                                .outline()
-                                .label("Choose a backup")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(store) = &this.store {
-                                        this.screen = Screen::BackupPicker(BackupPicker::new(
-                                            store,
-                                            "The vault file cannot be read.",
-                                        ));
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-            }
+            Screen::Unlock(unlock) => self.unlock_form(unlock, window, cx),
             Screen::NewPassword(new) => form
                 .child(heading("New master password"))
                 .child(hint(
@@ -482,8 +604,7 @@ impl PassLocker {
                     .char_indices()
                     .nth(35)
                     .map_or(text.len(), |(index, _)| index);
-                form.w(px(520.))
-                    .child(heading("Recovery key"))
+                form.child(heading("Recovery key"))
                     .child(
                         "Write it down or print it and keep it away from your PC. Without this key and without the master password your data is gone for good.",
                     )
@@ -573,7 +694,7 @@ impl PassLocker {
                     .min_h_full()
                     .items_center()
                     .justify_center()
-                    .py_8()
+                    .py_4()
                     .child(form),
             )
     }

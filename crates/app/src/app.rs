@@ -7,8 +7,8 @@ use std::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Icon, Selectable, Sizable, TitleBar, VirtualListScrollHandle,
-        WindowExt,
+        ActiveTheme, Disableable, Icon, Selectable, Sizable, TITLE_BAR_HEIGHT, TitleBar,
+        VirtualListScrollHandle, WindowExt,
         button::{Button, ButtonVariants},
         h_flex,
         input::InputState,
@@ -26,6 +26,7 @@ use crate::{
     entries::Editor,
     extension::Link,
     favicons::{self, Icons},
+    frame,
     gate::{BackupPicker, NewPassword, Setup, ShowRecoveryKey, Unlock, on_enter},
     generator_page::GeneratorState,
     import_page::ImportState,
@@ -40,6 +41,7 @@ actions!(passlocker, [LockNow, FocusSearch, NewEntry, CloseModal]);
 
 const SECONDS_PER_MINUTE: u64 = if cfg!(feature = "ui-driver") { 3 } else { 60 };
 pub const NAVIGATION_WIDTH: Pixels = px(184.);
+const SCREENSHOTS_ALLOWED: &str = "screenshots-allowed";
 const JUST_AFTER: Duration = Duration::from_millis(10);
 const CLEAR_CLIPBOARD_AFTER: Duration = Duration::from_secs(30);
 
@@ -185,7 +187,7 @@ impl PassLocker {
     fn on_tray(&mut self, event: TrayEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             TrayEvent::Open => {
-                platform::set_visible(&*window, true);
+                frame::open(&*window, cx);
                 window.activate_window();
             }
             TrayEvent::Lock => self.lock(window, cx),
@@ -205,7 +207,7 @@ impl PassLocker {
         if let Some(main) = self.main() {
             main.revealed = None;
         }
-        platform::set_visible(&*window, false);
+        platform::hide(&*window);
         cx.notify();
         false
     }
@@ -221,6 +223,8 @@ impl PassLocker {
             )),
             Err(error) => Screen::Fatal(error.to_string()),
         };
+        self.sync_capture(window, cx);
+        frame::fit(&*window, true, cx);
         cx.notify();
     }
 
@@ -250,6 +254,7 @@ impl PassLocker {
             _search: [search_changed, search_enter],
         }));
         self.sync_capture(window, cx);
+        frame::fit(&*window, false, cx);
         self.load_icons(cx);
         #[cfg(feature = "ui-driver")]
         self.load_test_import(window, cx);
@@ -326,13 +331,19 @@ impl PassLocker {
             }
         }
         self.show_gate(window, cx);
-        self.sync_capture(window, cx);
     }
 
-    fn sync_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let blocked = !self
-            .main()
-            .is_some_and(|main| main.vault.data.allow_screenshots);
+    pub fn sync_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let allowed = match &self.screen {
+            Screen::Main(main) => {
+                let allowed = main.vault.data.allow_screenshots;
+                let _ = self.set_note(SCREENSHOTS_ALLOWED, allowed);
+                allowed
+            }
+            Screen::Unlock(_) => self.has_note(SCREENSHOTS_ALLOWED),
+            _ => false,
+        };
+        let blocked = !allowed;
         if blocked == self.capture_blocked {
             return;
         }
@@ -345,6 +356,26 @@ impl PassLocker {
                 )),
                 cx,
             ),
+        }
+    }
+
+    fn has_note(&self, name: &str) -> bool {
+        self.directory
+            .as_ref()
+            .is_some_and(|directory| directory.join(name).exists())
+    }
+
+    fn set_note(&self, name: &str, wanted: bool) -> std::io::Result<()> {
+        match &self.directory {
+            Some(directory) if self.has_note(name) != wanted => {
+                let note = directory.join(name);
+                if wanted {
+                    std::fs::write(note, "")
+                } else {
+                    std::fs::remove_file(note)
+                }
+            }
+            _ => Ok(()),
         }
     }
 
@@ -640,8 +671,22 @@ impl Render for PassLocker {
                     .children(self.modal(main, window, cx))
                     .into_any_element()
             }
-            _ => self.gate(cx).into_any_element(),
+            _ => self.gate(window, cx).into_any_element(),
         };
+        let small = frame::is_small();
+        let plain = matches!(self.screen, Screen::Unlock(_));
+        let title_bar = TitleBar::new()
+            .window_controls(!small)
+            .when(plain, |bar| {
+                bar.bg(cx.theme().background)
+                    .border_color(cx.theme().background)
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .when(!plain, |title| title.child("PassLocker")),
+            )
+            .when(small, |bar| bar.child(small_window_controls(cx)));
         v_flex()
             .id("passlocker")
             .key_context("PassLocker")
@@ -673,7 +718,7 @@ impl Render for PassLocker {
                 }
             }))
             .child(drag::drag_anywhere())
-            .child(TitleBar::new().child(div().text_sm().child("PassLocker")))
+            .child(title_bar)
             .child(content)
     }
 }
@@ -684,6 +729,41 @@ fn until_next_second() -> Duration {
         .unwrap_or_default();
     let into_second = Duration::from_nanos(since_epoch.subsec_nanos().into());
     Duration::from_secs(1) - into_second + JUST_AFTER
+}
+
+fn small_window_controls(cx: &App) -> Div {
+    let control = |id, label, icon, area, hovered: Hsla, text: Hsla| {
+        h_flex()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .w(TITLE_BAR_HEIGHT)
+            .h_full()
+            .justify_center()
+            .hover(|style| style.bg(hovered).text_color(text))
+            .occlude()
+            .window_control_area(area)
+            .child(Icon::new(icon).small())
+    };
+    let theme = cx.theme();
+    h_flex()
+        .h_full()
+        .child(control(
+            "minimize",
+            "Minimize",
+            IconName::WindowMinimize,
+            WindowControlArea::Min,
+            theme.secondary_hover,
+            theme.secondary_foreground,
+        ))
+        .child(control(
+            "close",
+            "Close",
+            IconName::WindowClose,
+            WindowControlArea::Close,
+            theme.danger,
+            theme.danger_foreground,
+        ))
 }
 
 fn nav_content(icon: IconName, label: String) -> Div {

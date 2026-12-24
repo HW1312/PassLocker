@@ -23,7 +23,7 @@ use windows::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, PROCESS_CREAT
 
 use crate::{
     app::{Main, PassLocker},
-    browsers, pipe,
+    browsers, frame, pipe,
     platform::{self, Program},
     tray,
     widgets::{card, hint},
@@ -349,7 +349,7 @@ impl PassLocker {
     }
 
     fn ask_to_allow(&mut self, browser: Program, window: &mut Window, cx: &mut Context<Self>) {
-        platform::set_visible(&*window, true);
+        frame::open(&*window, cx);
         window.activate_window();
         if std::mem::replace(&mut self.link.asking, true) {
             return;

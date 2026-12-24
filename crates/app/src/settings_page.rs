@@ -106,6 +106,7 @@ impl PassLocker {
         let screen = std::mem::replace(&mut self.screen, Screen::Fatal(String::new()));
         if let Screen::Main(main) = screen {
             self.screen = Screen::ShowRecoveryKey(ShowRecoveryKey::new(main.vault, &key));
+            self.sync_capture(window, cx);
         }
     }
 
@@ -189,7 +190,7 @@ impl PassLocker {
                 .child(
                     card(cx)
                         .child(title("Screenshots"))
-                        .child(hint("While this is on, PassLocker does not show up in screenshots, recordings or screen sharing. If you turn it off, other programs can capture what is visible here. The unlock screen always stays protected.", cx))
+                        .child(hint("While this is on, PassLocker does not show up in screenshots, recordings or screen sharing. If you turn it off, other programs can capture what is visible here. This also applies to the unlock screen. The recovery key always stays protected.", cx))
                         .child(
                             Switch::new("block-screenshots")
                                 .label("Block screenshots")

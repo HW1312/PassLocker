@@ -62,7 +62,7 @@ use windows::{
             },
             WindowsAndMessaging::{
                 DestroyIcon, EnumWindows, GetIconInfo, GetWindowThreadProcessId, HICON, ICONINFO,
-                SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SetWindowDisplayAffinity, ShowWindow,
+                SW_HIDE, SW_SHOWNORMAL, SetWindowDisplayAffinity, ShowWindow,
                 WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
             },
         },
@@ -97,10 +97,10 @@ pub fn handle(window: &impl HasWindowHandle) -> Option<HWND> {
     }
 }
 
-pub fn set_visible(window: &impl HasWindowHandle, visible: bool) {
+pub fn hide(window: &impl HasWindowHandle) {
     if let Some(window) = handle(window) {
         // SAFETY: The handle belongs to the window, which is still open.
-        let _ = unsafe { ShowWindow(window, if visible { SW_SHOW } else { SW_HIDE }) };
+        let _ = unsafe { ShowWindow(window, SW_HIDE) };
     }
 }
 

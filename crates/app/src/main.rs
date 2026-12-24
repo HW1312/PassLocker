@@ -4,16 +4,19 @@ mod app;
 mod assets;
 mod authenticator_page;
 mod browsers;
+mod dial;
 mod drag;
 mod entries;
 mod extension;
 mod favicons;
+mod frame;
 mod gate;
 mod generator_page;
 mod groups;
 mod http;
 mod import_page;
 mod installer;
+mod key;
 mod pipe;
 mod platform;
 mod secrets;
@@ -71,13 +74,13 @@ fn setup_job(arguments: &[OsString]) -> Option<Job> {
 
 pub fn open_app(cx: &mut App) -> Task<Result<()>> {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(1080.), px(720.)), cx)),
-        window_min_size: Some(size(px(860.), px(560.))),
+        window_bounds: Some(WindowBounds::centered(None, frame::LOCKED, cx)),
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title("PassLocker");
         drag::install(&*window);
+        frame::install(&*window, cx);
         let screen = platform::set_capture_blocked(&*window, true);
         let launch = cx.global::<Launch>();
         let mut missing = Vec::new();

@@ -152,7 +152,9 @@ content may still be recoverable for a while.
 ## Files
 
 The vault is stored in `%APPDATA%\PassLocker\vault.plk`, with backups next to it
-in `backups`. The format is described in [docs/FORMAT.md](docs/FORMAT.md).
+in `backups`. The format is described in [docs/FORMAT.md](docs/FORMAT.md). If you
+allow screenshots, an empty file named `screenshots-allowed` appears there, so
+that the unlock screen knows about it before the vault is open.
 
 ## Security issues
 
