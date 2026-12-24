@@ -55,9 +55,13 @@ gh attestation verify PassLocker-Setup.exe --repo HW1312/PassLocker
 
 ## Browser extension
 
-The extension in [extension](extension) fills in logins on the page you are on.
-Click its icon or press `Ctrl+Shift+L`, then pick a login. It is off until you
-turn on "Allow the browser extension" in the settings.
+Get it from the
+[Chrome Web Store](https://chromewebstore.google.com/detail/passlocker/kahpjfnhgneofpgjlnpficcgdgefcncd).
+Edge and Brave can install it from there too. Then turn on "Allow the browser
+extension" in the settings of the app.
+
+It fills in logins on the page you are on: click its icon or press
+`Ctrl+Shift+L`, then pick a login.
 
 - It cannot see your websites in general, only the page on which you click it.
 - If you turn on "Show in login fields" in its popup, a small button appears
@@ -72,8 +76,9 @@ turn on "Allow the browser extension" in the settings.
   fill in logins.
 
 What it does with data is described in the [privacy policy](docs/PRIVACY.md).
-Until it is in the Chrome Web Store, you can load the folder `extension` by hand:
-open `chrome://extensions`, turn on "Developer mode" and choose "Load unpacked".
+The code is in [extension](extension). To try out changes, remove the version from
+the store, open `chrome://extensions`, turn on "Developer mode" and load that
+folder with "Load unpacked".
 
 ## Updates
 
