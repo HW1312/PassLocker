@@ -1,3 +1,14 @@
+<p align="center">
+  <img src="docs/images/banner.png" alt="PassLocker, an offline password manager for Windows" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/HW1312/PassLocker/releases/latest"><img src="https://img.shields.io/github/v/release/HW1312/PassLocker?label=download&color=2F6BE6" alt="Latest release"></a>
+  <a href="https://chromewebstore.google.com/detail/passlocker/kahpjfnhgneofpgjlnpficcgdgefcncd"><img src="https://img.shields.io/chrome-web-store/v/kahpjfnhgneofpgjlnpficcgdgefcncd?label=chrome%20extension&color=2F6BE6" alt="Chrome Web Store"></a>
+  <a href="https://github.com/HW1312/PassLocker/actions/workflows/ci.yml"><img src="https://github.com/HW1312/PassLocker/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/HW1312/PassLocker?color=2F6BE6" alt="License"></a>
+</p>
+
 # PassLocker
 
 A password manager for Windows that works offline. No account, no server, no
@@ -5,9 +16,24 @@ telemetry. The only connection it can make is the optional check for updates.
 Written in Rust, with a user interface built on
 [GPUI](https://gpui.rs).
 
+**[Download for Windows](https://github.com/HW1312/PassLocker/releases/latest)** ·
+**[Get the browser extension](https://chromewebstore.google.com/detail/passlocker/kahpjfnhgneofpgjlnpficcgdgefcncd)**
+
 > **Not independently audited.** PassLocker uses well-established crypto
 > libraries (RustCrypto), but nobody independent has reviewed how they are put
 > together. If that matters to you, use Bitwarden or KeePassXC.
+
+<p align="center">
+  <img src="docs/images/unlock.gif" alt="Unlocking PassLocker: the dial turns with every key, then the vault opens" width="560">
+</p>
+
+| Passwords | Authenticator |
+| --- | --- |
+| ![Password cards with website icons, favorites first](docs/images/passwords.png) | ![One-time codes with the time left](docs/images/authenticator.png) |
+| **Secrets** | **Generator** |
+| ![API keys and server logins in groups](docs/images/secrets.png) | ![Generator for passwords and passphrases](docs/images/generator.png) |
+
+All accounts in the pictures are made up.
 
 ## Features
 
@@ -67,6 +93,10 @@ Get it from the
 [Chrome Web Store](https://chromewebstore.google.com/detail/passlocker/kahpjfnhgneofpgjlnpficcgdgefcncd).
 Edge and Brave can install it from there too. Then turn on "Allow the browser
 extension" in the settings of the app.
+
+<p align="center">
+  <img src="docs/images/extension.png" alt="Choosing an account right in the login field of a website" width="620">
+</p>
 
 It fills in logins on the page you are on: click its icon or press
 `Ctrl+Shift+L`, then pick a login.
