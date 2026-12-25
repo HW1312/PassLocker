@@ -64,10 +64,10 @@ use windows::{
                 SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
             },
             WindowsAndMessaging::{
-                DestroyIcon, EnumWindows, FindWindowW, GetCursorPos, GetForegroundWindow,
-                GetIconInfo, GetWindowThreadProcessId, HICON, ICONINFO, SW_HIDE, SW_SHOWNORMAL,
-                SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
-                WDA_MONITOR, WDA_NONE,
+                DestroyIcon, EnumWindows, FindWindowW, GetCursorPos, GetIconInfo,
+                GetWindowThreadProcessId, HICON, ICONINFO, SW_HIDE, SW_SHOWNORMAL,
+                SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+                WDA_NONE,
             },
         },
     },
@@ -105,27 +105,6 @@ pub fn hide(window: &impl HasWindowHandle) {
     if let Some(window) = handle(window) {
         // SAFETY: The handle belongs to the window, which is still open.
         let _ = unsafe { ShowWindow(window, SW_HIDE) };
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Foreground(HWND);
-
-impl Foreground {
-    pub fn current() -> Option<Self> {
-        let mut process = 0;
-        // SAFETY: `process` is a valid target, and Windows checks the handle.
-        let window = unsafe {
-            let window = GetForegroundWindow();
-            GetWindowThreadProcessId(window, Some(&mut process));
-            window
-        };
-        (!window.is_invalid() && process != std::process::id()).then_some(Self(window))
-    }
-
-    pub fn activate(self) {
-        // SAFETY: Windows checks the handle.
-        let _ = unsafe { SetForegroundWindow(self.0) };
     }
 }
 

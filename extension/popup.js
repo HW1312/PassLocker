@@ -1,25 +1,39 @@
-const HOST = "com.hw1312.passlocker";
+import { HOST, SAVING, WEBSITES, readSettings, replaceBrowserQuestion } from "./settings.js";
+import { markShown, staysVisible, watchVisibility } from "./visible.js";
+
 const DOWNLOAD = "https://github.com/HW1312/PassLocker/releases/latest";
 const PRIVACY = "https://github.com/HW1312/PassLocker/blob/main/docs/PRIVACY.md";
-const WEBSITES = { origins: ["https://*/*"] };
 const AGREED = "agreed";
 const FIELDS = { username: "username", password: "password", code: "one-time code" };
-const VISIBLE_BEFORE_CLICK = 250;
 const FADE_OUT = 150;
 
 const atField = window !== window.top;
 const content = document.getElementById("content");
 const footer = document.querySelector("footer");
-const inFields = document.getElementById("in-fields");
+const SWITCHES = [
+  {
+    input: document.getElementById("in-fields"),
+    setting: "showInFields",
+    needs: WEBSITES,
+    title: "Show PassLocker in login fields?",
+    text: "A small PassLocker button appears in login fields. Click it and pick an account to fill it in, or get a strong password for a new account.\n\nFor this, the extension needs access to all websites. It only looks for login fields, on your PC. The address of a page goes to the PassLocker app only when you click the button.",
+  },
+  {
+    input: document.getElementById("offer-to-save"),
+    setting: "offerToSave",
+    needs: SAVING,
+    title: "Offer to save logins?",
+    text: "After you log in or sign up somewhere, PassLocker asks whether to save the login. The browser itself then no longer asks.\n\nFor this, the extension needs access to all websites and their icons, and to this one privacy setting. It reads the username and password you submit and compares them with your vault, through the PassLocker app on this PC. It keeps them in memory for 3 minutes at most and never sends them over the internet.",
+  },
+];
 const copyOf = (id) => document.getElementById(id).content.cloneNode(true);
 
 document.documentElement.classList.toggle("at-field", atField);
-const listId = location.hash.slice(1);
 const unanswered = [];
 let tab;
+let page;
 let port;
-let visibleSince;
-let shownAt;
+let opened = { isNew: false, isLogin: true };
 let refreshOnReturn = false;
 let clearing;
 
@@ -42,7 +56,7 @@ function ask(message) {
 }
 
 function tellPage(message) {
-  return chrome.tabs.sendMessage(tab.id, { ...message, list: listId }).catch(() => {});
+  page?.postMessage(message);
 }
 
 function message(title, text, ...actions) {
@@ -73,7 +87,7 @@ function link(label, address, className = "action") {
 
 function show(...elements) {
   content.replaceChildren(...elements);
-  shownAt = performance.now();
+  markShown();
   if (atField) {
     tellPage({ type: "size", height: Math.ceil(document.body.getBoundingClientRect().height) });
     if (document.hasFocus()) focusFirst();
@@ -158,7 +172,7 @@ async function findFields() {
   const origin = new URL(tab.url).origin;
   return frames
     .filter(({ result }) => result?.origin === origin && result.fields.length > 0)
-    .map(({ documentId, result }) => ({ documentId, fields: result.fields }));
+    .map(({ documentId, result }) => ({ documentId, fields: result.fields, longest: result.longest }));
 }
 
 function pickFrame(frames, login) {
@@ -180,12 +194,32 @@ async function fill(login, showAgain) {
     showProblem(reply.status);
     return;
   }
+  await fillFrame(frame, reply.values);
+}
+
+async function fillFrame(frame, values) {
   await chrome.scripting.executeScript({
     target: { tabId: tab.id, documentIds: [frame.documentId] },
     func: (values) => globalThis.passlocker.fill(values),
-    args: [reply.values],
+    args: [values],
   });
   close();
+}
+
+const findNewFields = async () => (await findFields()).find(({ fields }) => fields.includes("fresh"));
+
+async function fillNewPassword() {
+  const frame = await findNewFields();
+  if (!frame) {
+    close();
+    return;
+  }
+  const reply = await ask({ type: "generate", url: tab.url, longest: frame.longest });
+  if (reply.status === "generated") {
+    await fillFrame(frame, { fresh: reply.password });
+  } else {
+    showProblem(reply.status);
+  }
 }
 
 async function copy(login, field, showAgain) {
@@ -197,23 +231,21 @@ async function copy(login, field, showAgain) {
   }
 }
 
-function isReallyVisible() {
-  return !atField || performance.now() - Math.max(visibleSince, shownAt) >= VISIBLE_BEFORE_CLICK;
+function onClick(element, action) {
+  element.addEventListener("click", async () => {
+    if (await staysVisible()) attempt(action);
+  });
 }
 
-async function staysVisible() {
-  while (!isReallyVisible()) {
-    if (visibleSince === undefined) return false;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  return true;
+function newPasswordRow() {
+  const row = copyOf("login");
+  row.querySelector(".name").textContent = "Use a strong password";
+  row.querySelector(".detail").textContent = atField ? "" : "Stays in PassLocker under “Generator”";
+  onClick(row.querySelector(".fill"), fillNewPassword);
+  return row;
 }
 
 function loginRow(login, showAgain, { copyable, detailed }) {
-  const onClick = (element, action) =>
-    element.addEventListener("click", async () => {
-      if (await staysVisible()) attempt(action);
-    });
   const row = copyOf("login");
   row.querySelector(".name").textContent = login.username || login.title;
   if (login.username && detailed) {
@@ -239,11 +271,12 @@ function needsDetail(login, logins) {
   return login.title.toLowerCase() !== new URL(tab.url).hostname.replace(/^www\./, "");
 }
 
-function showLogins(logins) {
+function showLogins(logins, isNew) {
   const showWith = (...above) => {
     const list = document.createElement("ul");
     const copyable = above.length > 0;
     list.append(
+      ...(isNew ? [newPasswordRow()] : []),
       ...logins.map((login) => loginRow(login, showWith, { copyable, detailed: needsDetail(login, logins) })),
     );
     show(...above, list);
@@ -273,15 +306,28 @@ function agree() {
   });
 }
 
-function offerInFields() {
-  inFields.checked = false;
+function offerSwitch({ input, setting, needs, title, text }) {
+  input.checked = false;
   footer.hidden = true;
-  const text =
-    "A small PassLocker button appears in login fields. Click it and pick an account to fill it in.\n\nFor this, the browser asks you to give the extension access to all websites. It only looks for login fields, on your PC. The address of a page goes to the PassLocker app only when you click the button.";
   const turnOn = async () => {
-    if (await chrome.permissions.request(WEBSITES)) close();
+    chrome.storage.local.set({ ...switchedOn(), [setting]: true });
+    if (await chrome.permissions.request(needs)) close();
   };
-  show(message("Show PassLocker in login fields?", text, button("Turn on", turnOn)));
+  show(message(title, text, link("Privacy policy", PRIVACY, "privacy"), button("Turn on", turnOn)));
+}
+
+function switchedOn() {
+  return Object.fromEntries(SWITCHES.map(({ input, setting }) => [setting, input.checked]));
+}
+
+async function turnOff() {
+  const settings = switchedOn();
+  await chrome.storage.local.set(settings);
+  if (!settings.offerToSave) {
+    await replaceBrowserQuestion(false);
+    await chrome.permissions.remove({ permissions: SAVING.permissions });
+  }
+  if (!Object.values(settings).includes(true)) await chrome.permissions.remove(WEBSITES);
 }
 
 async function findTab() {
@@ -297,7 +343,8 @@ async function start({ quiet = false } = {}) {
       await agree();
       localStorage.setItem(AGREED, "yes");
     }
-    inFields.checked = await chrome.permissions.contains(WEBSITES);
+    const settings = await readSettings();
+    for (const { input, setting } of SWITCHES) input.checked = settings[setting];
     footer.hidden = false;
   }
   tab = await findTab();
@@ -310,10 +357,14 @@ async function start({ quiet = false } = {}) {
   const reply = await ask({ type: "find", url: tab.url, quiet });
   if (reply.status !== "logins") {
     showProblem(reply.status);
-  } else if (reply.logins.length === 0) {
-    showNoLogins(url);
+    return;
+  }
+  const isNew = atField ? opened.isNew : (await findNewFields().catch(() => undefined)) !== undefined;
+  const logins = opened.isLogin ? reply.logins : [];
+  if (logins.length > 0 || isNew) {
+    showLogins(logins, isNew);
   } else {
-    showLogins(reply.logins);
+    showNoLogins(url);
   }
 }
 
@@ -331,18 +382,14 @@ async function attempt(action) {
   }
 }
 
-inFields.addEventListener("change", () => {
-  if (inFields.checked) {
-    offerInFields();
-  } else {
-    chrome.permissions.remove(WEBSITES);
-  }
-});
+for (const option of SWITCHES) {
+  option.input.addEventListener("change", () => (option.input.checked ? offerSwitch(option) : turnOff()));
+}
 
-function onPageMessage(message, sender) {
-  if (sender.tab?.id !== tab.id || message.list !== listId) return;
+function onPageMessage(message) {
   if (message.type === "open") {
     clearTimeout(clearing);
+    opened = { isNew: message.isNew, isLogin: message.isLogin };
     content.replaceChildren(copyOf("waiting"));
     attempt(start);
   } else if (message.type === "closed") {
@@ -354,8 +401,9 @@ function onPageMessage(message, sender) {
 async function prepare() {
   content.append(copyOf("waiting"));
   tab = await findTab();
-  chrome.runtime.onMessage.addListener(onPageMessage);
-  tellPage({ type: "ready" });
+  page = chrome.tabs.connect(tab.id, { name: location.hash.slice(1) });
+  page.onMessage.addListener(onPageMessage);
+  page.onDisconnect.addListener(() => (page = undefined));
 }
 
 if (atField) {
@@ -366,13 +414,7 @@ if (atField) {
     else if (document.activeElement === document.body) focusFirst();
     left = false;
   });
-  const watch = new IntersectionObserver(
-    ([entry]) => {
-      visibleSince = entry.isVisible ? (visibleSince ?? performance.now()) : undefined;
-    },
-    { threshold: 0.9, trackVisibility: true, delay: 100 },
-  );
-  watch.observe(content);
+  watchVisibility(content);
   window.addEventListener("keydown", (event) => {
     const rows = [...content.querySelectorAll(".fill")];
     const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];

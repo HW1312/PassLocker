@@ -1,3 +1,4 @@
+pub mod attachment;
 pub mod error;
 pub mod format;
 pub mod generator;
@@ -7,15 +8,18 @@ pub mod otp;
 pub mod recovery;
 pub mod secret;
 pub mod store;
+pub mod submitted;
 pub mod vault;
 pub mod website;
 
+pub use attachment::Attachment;
 pub use error::{Error, Result};
 pub use format::KdfParams;
 pub use model::{Entry, EntryId, EntryKind, Field, FieldKind, Source, VaultData};
 pub use recovery::RecoveryKey;
 pub use secret::Secret;
 pub use store::{StoreState, VaultStore};
+pub use submitted::{GeneratedPassword, Novelty, SubmittedLogin};
 pub use vault::Vault;
 pub use website::Website;
 

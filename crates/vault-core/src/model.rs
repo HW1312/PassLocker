@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, Secret, otp::OtpConfig, random_bytes};
+use crate::{Attachment, Error, GeneratedPassword, Result, Secret, otp::OtpConfig, random_bytes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -50,6 +50,10 @@ impl Source {
 pub enum EntryKind {
     #[default]
     Login,
+    Card,
+    Wifi,
+    Identity,
+    Note,
     ApiKey,
     Token,
     OauthClient,
@@ -65,6 +69,10 @@ impl EntryKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Login => "Password",
+            Self::Card => "Payment card",
+            Self::Wifi => "Wi-Fi",
+            Self::Identity => "ID document",
+            Self::Note => "Secure note",
             Self::ApiKey => "API key",
             Self::Token => "Access token",
             Self::OauthClient => "OAuth client",
@@ -75,6 +83,10 @@ impl EntryKind {
             Self::RecoveryCodes => "Recovery codes",
             Self::Other => "Other",
         }
+    }
+
+    pub fn is_everyday(self) -> bool {
+        matches!(self, Self::Card | Self::Wifi | Self::Identity | Self::Note)
     }
 
     fn is_login(&self) -> bool {
@@ -111,6 +123,8 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "EntryKind::is_login")]
     pub kind: EntryKind,
     pub title: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
@@ -125,6 +139,8 @@ pub struct Entry {
     pub otp: Option<OtpConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<Field>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -143,6 +159,7 @@ impl Entry {
             id: EntryId::generate()?,
             kind: EntryKind::Login,
             title: title.into(),
+            favorite: false,
             url: String::new(),
             username: String::new(),
             password: Secret::default(),
@@ -150,6 +167,7 @@ impl Entry {
             notes: Secret::default(),
             otp: None,
             fields: Vec::new(),
+            files: Vec::new(),
             sources: Vec::new(),
             group: String::new(),
             environment: String::new(),
@@ -201,6 +219,10 @@ impl Entry {
         .iter()
         .any(|field| field.to_lowercase().contains(needle_lowercase))
             || (self.is_secret() && self.kind.label().to_lowercase().contains(needle_lowercase))
+            || self
+                .files
+                .iter()
+                .any(|file| file.name.to_lowercase().contains(needle_lowercase))
             || self.fields.iter().any(|field| {
                 field.kind == FieldKind::Text
                     && field
@@ -224,6 +246,10 @@ pub struct VaultData {
     pub check_updates: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_extension: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_save: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated: Vec<GeneratedPassword>,
 }
 
 impl VaultData {
@@ -259,7 +285,11 @@ impl VaultData {
             .filter(|entry| entry.deleted_at.is_some() == in_trash && entry.matches(&needle))
             .collect();
         hits.sort_by_cached_key(|entry| {
-            (entry.title.to_lowercase(), entry.username.to_lowercase())
+            (
+                !entry.favorite,
+                entry.title.to_lowercase(),
+                entry.username.to_lowercase(),
+            )
         });
         hits
     }
@@ -335,6 +365,8 @@ impl VaultData {
     pub fn upsert(&mut self, mut entry: Entry, now: u64) {
         entry.updated_at = now;
         entry.group = self.known_group(&entry.group, |other| other.id != entry.id);
+        self.generated
+            .retain(|generated| generated.password != entry.password);
         match self
             .entries
             .iter_mut()
@@ -346,6 +378,11 @@ impl VaultData {
             }
             None => self.entries.push(entry),
         }
+    }
+
+    pub fn set_favorite(&mut self, id: EntryId, favorite: bool) -> Result<()> {
+        self.get_mut(id)?.favorite = favorite;
+        Ok(())
     }
 
     pub fn move_to_trash(&mut self, id: EntryId, now: u64) -> Result<()> {
@@ -477,6 +514,49 @@ mod tests {
         assert_eq!(data.rename_group("Project 1", "github", 2), "GITHUB");
         assert_eq!(groups(&data), [("GITHUB".to_owned(), 3)]);
         assert_eq!(data.search("loose", false)[0].group, "");
+    }
+
+    #[test]
+    fn favorites_come_first() {
+        let mut data = VaultData::default();
+        let mut ids = Vec::new();
+        for title in ["Apple", "Bank", "Car"] {
+            let entry = Entry::new(title, 1).unwrap();
+            assert!(!serde_json::to_string(&entry).unwrap().contains("favorite"));
+            ids.push(entry.id);
+            data.upsert(entry, 1);
+        }
+        data.set_favorite(ids[2], true).unwrap();
+        let titles = |data: &VaultData| -> Vec<String> {
+            let found = data.search("", false).into_iter();
+            found.map(|entry| entry.title.clone()).collect()
+        };
+        assert_eq!(titles(&data), ["Car", "Apple", "Bank"]);
+        let json = serde_json::to_string(&data).unwrap();
+        assert_eq!(serde_json::from_str::<VaultData>(&json).unwrap(), data);
+        data.set_favorite(ids[2], false).unwrap();
+        assert_eq!(titles(&data), ["Apple", "Bank", "Car"]);
+    }
+
+    #[test]
+    fn everyday_kinds_and_files_survive_saving() {
+        for (kind, name) in [
+            (EntryKind::Card, "card"),
+            (EntryKind::Wifi, "wifi"),
+            (EntryKind::Identity, "identity"),
+            (EntryKind::Note, "note"),
+        ] {
+            assert!(kind.is_everyday() && !EntryKind::ApiKey.is_everyday());
+            let mut entry = Entry::new("x", 1).unwrap();
+            entry.kind = kind;
+            entry.files = vec![Attachment::new("Scan.pdf", b"%PDF").unwrap()];
+            let json = serde_json::to_string(&entry).unwrap();
+            assert!(json.contains(&format!(r#""kind":"{name}""#)));
+            assert_eq!(serde_json::from_str::<Entry>(&json).unwrap(), entry);
+            let mut data = VaultData::default();
+            data.upsert(entry, 1);
+            assert_eq!(data.search("scan", false).len(), 1);
+        }
     }
 
     #[test]

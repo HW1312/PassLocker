@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>PassLocker</title>
+    <link rel="stylesheet" href="theme.css">
+    <link rel="stylesheet" href="offer.css">
+    <script src="offer.js" type="module"></script>
+  </head>
+  <body>
+    <header>
+      <span id="tile">
+        <span id="letter"></span>
+        <img id="site-icon" alt="" hidden>
+        <img id="badge" src="icons/32.png" alt="">
+        <svg id="done" viewBox="0 0 24 24" hidden><path d="m6 12.5 4 4 8-9" pathLength="1"/></svg>
+      </span>
+      <span class="text">
+        <h1 id="title"></h1>
+        <span id="site" class="detail"></span>
+      </span>
+      <button type="button" id="dismiss" class="icon" title="Not now" aria-label="Not now">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <main id="content" aria-live="polite"></main>
+
+    <template id="ask">
+      <form>
+        <div class="card">
+          <label class="entry">
+            <span class="label">Email or username</span>
+            <input class="username" placeholder="Not found, type it here" autocomplete="off" spellcheck="false">
+          </label>
+          <div class="entry">
+            <span class="label" id="password-label">Password</span>
+            <span class="password">••••••••••</span>
+            <button type="button" class="icon" name="reveal" title="Show password" aria-label="Show password">
+              <svg viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <button class="action"></button>
+        <div class="others">
+          <button type="button" name="new">Save as a new login</button>
+          <button type="button" name="never">Never on this website</button>
+        </div>
+      </form>
+    </template>
+
+    <template id="login">
+      <button type="button" class="entry fill">
+        <span class="text">
+          <span class="name"></span>
+          <span class="detail"></span>
+        </span>
+        <span class="tag">Update</span>
+      </button>
+    </template>
+
+    <template id="connect">
+      <form>
+        <p></p>
+        <button class="action"></button>
+      </form>
+    </template>
+  </body>
+</html>

@@ -31,6 +31,8 @@ pub enum Error {
     #[error("The entry no longer exists.")]
     EntryNotFound,
     #[error("{0}")]
+    Attachment(&'static str),
+    #[error("{0}")]
     Generator(&'static str),
     #[error("{0}")]
     Otp(&'static str),

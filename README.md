@@ -12,6 +12,9 @@ Written in Rust, with a user interface built on
 ## Features
 
 - Passwords with email/username, website, note, and a trash
+- Favorites: pinned entries come first in the list and in the quick search
+- Payment cards, Wi-Fi, ID documents and secure notes
+- Files up to 5 MB, encrypted together with the entry they belong to
 - Authenticator with all one-time codes (TOTP) in one place, from a secret, an
   `otpauth://` link or a QR image, including exports from Google Authenticator
 - Secrets for developers: API keys, tokens, OAuth clients, SSH keys, `.env`
@@ -19,8 +22,9 @@ Written in Rust, with a user interface built on
   Sort them into groups such as “GitHub” or “Project 1”, and those into
   environments such as production and staging
 - Quick search: press `Ctrl+Shift+Space` anywhere in Windows, type a few letters
-  and press Enter to copy the password. You can change the shortcut or turn it
-  off
+  and press Enter to copy the password. `Ctrl+Shift+Enter` types username and
+  password into the program you came from, without the clipboard. You can change
+  the shortcut or turn it off
 - Generator for passwords and passphrases
 - The last 10 passwords of an entry stay available after you change it
 - Import from Chrome, Edge and Brave: PassLocker lists all browser profiles,
@@ -29,7 +33,7 @@ Written in Rust, with a user interface built on
 - Website icons without a download: they come from the local icon stores of
   Chrome, Edge and Brave
 - Browser extension for Chrome, Edge and Brave that fills in logins and one-time
-  codes, see below
+  codes, suggests strong passwords and offers to save new logins, see below
 - Recovery key and the last 10 backups, all encrypted
 - Stays next to the clock when you close the window. Right-click the icon to
   lock or quit. If you like, it starts there together with Windows
@@ -69,11 +73,15 @@ It fills in logins on the page you are on: click its icon or press
 
 - It cannot see your websites in general, only the page on which you click it.
 - If you turn on "Show in login fields" in its popup, a small button appears
-  right in the fields. Only then does the browser ask to give it access to all
-  https websites.
+  right in the fields. For a new account it suggests a strong password. Only then
+  does the browser ask to give it access to all https websites.
+- If you turn on "Offer to save logins", it asks after you log in or sign up
+  whether to save the login or update the password. For this it reads the
+  username and password you submit. The browser's own question is turned off
+  while this is on.
 - Nothing is filled in without your click, and a page cannot read the list or
   cover it up to steal a click.
-- It stores no logins. It asks the running app, which has to be unlocked.
+- It stores no logins on the drive. It asks the running app, which has to be unlocked.
 - The app decides which logins belong to a website: only those of the same
   domain, and on unencrypted `http://` pages only logins saved for them.
 - The first time after a browser start, PassLocker asks whether this browser may
@@ -127,7 +135,10 @@ UI tests. Never enable it in a build you actually use.
   icon next to the clock is left.
 - **Simple stealers:** other programs without admin rights cannot read
   PassLocker's memory, and the window does not show up in screenshots or screen
-  sharing (can be turned off in the settings). Once installed, the program sits in a folder only admins can change.
+  sharing (can be turned off in the settings). Once installed, the program sits
+  in a folder only admins can change.
+- **Typing into the wrong window:** “type in” stops as soon as another window
+  comes to the front, and never presses Enter for you.
 - **Clipboard:** copied secrets stay out of the Windows history (Win+V) and are
   cleared after 30 seconds.
 

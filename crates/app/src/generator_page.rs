@@ -16,7 +16,7 @@ use vault_core::{
 
 use crate::{
     app::{Main, PassLocker},
-    entries::page,
+    entries::{HIDDEN, day, page},
     widgets::{card, choice, heading, hint, row},
 };
 
@@ -25,6 +25,7 @@ pub struct GeneratorState {
     words: usize,
     use_words: bool,
     result: Option<Secret>,
+    shown: Option<usize>,
     length_slider: Entity<SliderState>,
     words_slider: Entity<SliderState>,
     _subscriptions: [Subscription; 2],
@@ -74,6 +75,7 @@ impl GeneratorState {
             words,
             use_words: false,
             result: None,
+            shown: None,
             length_slider,
             words_slider,
             _subscriptions: subscriptions,
@@ -87,6 +89,19 @@ impl GeneratorState {
             generator::passphrase(self.words, "-")
         } else {
             generator::password(&self.options)
+        }
+    }
+
+    pub fn generate_up_to(&self, longest: Option<usize>) -> vault_core::Result<Secret> {
+        let generated = self.generate()?;
+        match longest {
+            Some(longest) if generated.expose().chars().count() > longest => {
+                generator::password(&PasswordOptions {
+                    length: longest.min(self.options.length).max(generator::MIN_LENGTH),
+                    ..self.options.clone()
+                })
+            }
+            _ => Ok(generated),
         }
     }
 
@@ -114,6 +129,103 @@ impl PassLocker {
             main.generator.regenerate();
             cx.notify();
         }
+    }
+
+    fn generated_card(&self, main: &Main, cx: &mut Context<Self>) -> Option<Div> {
+        let generated = &main.vault.data.generated;
+        if generated.is_empty() {
+            return None;
+        }
+        let rows = generated.iter().enumerate().map(|(index, item)| {
+            let shown = main.generator.shown == Some(index);
+            let (icon, verb) = if shown {
+                (IconName::EyeOff, "Hide")
+            } else {
+                (IconName::Eye, "Show")
+            };
+            let button = |id: &'static str, icon: IconName, label: &'static str| {
+                Button::new((id, index))
+                    .ghost()
+                    .icon(icon)
+                    .accessibility_label(label)
+                    .tooltip(label)
+            };
+            row()
+                .w_full()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(hint(
+                            format!("{}, {}", item.website, day(item.created_at)),
+                            cx,
+                        ))
+                        .child(if shown {
+                            div()
+                                .font_family("Consolas")
+                                .child(item.password.expose().to_owned())
+                        } else {
+                            div().child(HIDDEN)
+                        }),
+                )
+                .child(button("show-generated", icon, verb).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Some(main) = this.main() {
+                            main.generator.shown = (!shown).then_some(index);
+                            cx.notify();
+                        }
+                    },
+                )))
+                .child(
+                    button("copy-generated", IconName::Copy, "Copy password").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            let password = this.main().and_then(|main| {
+                                let item = main.vault.data.generated.get(index)?;
+                                Some(item.password.clone())
+                            });
+                            if let Some(password) = password {
+                                this.copy("Password", password.expose(), window, cx);
+                            }
+                        }),
+                    ),
+                )
+                .child(
+                    button("save-generated", IconName::Plus, "Save as a login").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.save_generated(index, window, cx)
+                        }),
+                    ),
+                )
+        });
+        Some(
+            card(cx)
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Used in the browser"),
+                        )
+                        .child(
+                            Button::new("clear-generated")
+                                .ghost()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit(window, cx, |vault| {
+                                        vault.data.generated.clear();
+                                        Ok(())
+                                    });
+                                })),
+                        ),
+                )
+                .child(hint(
+                    "Passwords the browser extension filled in that you have not saved as a login yet. The last 20 are kept.",
+                    cx,
+                ))
+                .children(rows),
+        )
     }
 
     pub fn generator_page(&self, main: &Main, cx: &mut Context<Self>) -> impl IntoElement {
@@ -239,9 +351,10 @@ impl PassLocker {
                 )
                 .child(options)
                 .child(hint(
-                    "“Generate” when editing a password uses the same settings.",
+                    "“Generate” when editing a password and the browser extension use the same settings.",
                     cx,
-                )),
+                ))
+                .children(self.generated_card(main, cx)),
         )
     }
 }

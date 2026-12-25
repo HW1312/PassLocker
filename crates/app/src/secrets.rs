@@ -18,7 +18,13 @@ use crate::{
     widgets::{action_tile, choice, hint, row, text_input, welcome},
 };
 
-const KINDS: [EntryKind; 9] = [
+const EVERYDAY: [EntryKind; 4] = [
+    EntryKind::Card,
+    EntryKind::Wifi,
+    EntryKind::Identity,
+    EntryKind::Note,
+];
+const DEVELOPER: [EntryKind; 9] = [
     EntryKind::ApiKey,
     EntryKind::Token,
     EntryKind::OauthClient,
@@ -33,6 +39,10 @@ const KINDS: [EntryKind; 9] = [
 fn icon(kind: EntryKind) -> IconName {
     match kind {
         EntryKind::Login | EntryKind::ApiKey => IconName::KeyRound,
+        EntryKind::Card => IconName::CreditCard,
+        EntryKind::Wifi => IconName::Wifi,
+        EntryKind::Identity => IconName::IdCard,
+        EntryKind::Note => IconName::StickyNote,
         EntryKind::Token => IconName::Ticket,
         EntryKind::OauthClient => IconName::Blocks,
         EntryKind::SshKey => IconName::Terminal,
@@ -48,6 +58,22 @@ fn template(kind: EntryKind) -> &'static [(&'static str, FieldKind)] {
     use FieldKind::{Block, Hidden, Text};
     match kind {
         EntryKind::Login => &[],
+        EntryKind::Card => &[
+            ("Name on the card", Text),
+            ("Card number", Hidden),
+            ("Expires", Text),
+            ("Security code", Hidden),
+            ("PIN", Hidden),
+        ],
+        EntryKind::Wifi => &[("Network", Text), ("Password", Hidden)],
+        EntryKind::Identity => &[
+            ("Full name", Text),
+            ("Document number", Hidden),
+            ("Date of birth", Text),
+            ("Issued by", Text),
+            ("Expires", Text),
+        ],
+        EntryKind::Note => &[("Text", Block)],
         EntryKind::ApiKey => &[("Key ID", Text), ("API key", Hidden)],
         EntryKind::Token => &[("Token", Hidden)],
         EntryKind::OauthClient => &[("Client ID", Text), ("Client secret", Hidden)],
@@ -218,20 +244,30 @@ impl PassLocker {
     }
 
     pub fn kind_choice(&self, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().w_full().gap_1().child(hint("Type", cx)).child(
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .gap_2()
-                .children(KINDS.map(|kind| {
+        let kinds = |title: &'static str, kinds: &[EntryKind]| {
+            let buttons: Vec<Button> = kinds
+                .iter()
+                .map(|kind| {
+                    let kind = *kind;
                     let button = Button::new(SharedString::from(format!("kind-{}", kind.label())))
                         .icon(icon(kind))
                         .label(kind.label());
                     choice(button, editor.kind() == kind, cx).on_click(
                         cx.listener(move |this, _, window, cx| this.change_kind(kind, window, cx)),
                     )
-                })),
-        )
+                })
+                .collect();
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(hint(title, cx))
+                .child(h_flex().w_full().flex_wrap().gap_2().children(buttons))
+        };
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(kinds("Everyday", &EVERYDAY))
+            .child(kinds("For developers", &DEVELOPER))
     }
 
     pub fn field_inputs(&self, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
@@ -239,7 +275,7 @@ impl PassLocker {
             .fields
             .iter()
             .enumerate()
-            .map(|(index, field)| self.field_input(index, field, cx))
+            .map(|(index, field)| self.field_input(index, field, editor.kind(), cx))
             .collect();
         let add = |id: &'static str, label: &'static str, kind: FieldKind| {
             Button::new(id)
@@ -262,7 +298,13 @@ impl PassLocker {
         )
     }
 
-    fn field_input(&self, index: usize, field: &FieldEditor, cx: &mut Context<Self>) -> AnyElement {
+    fn field_input(
+        &self,
+        index: usize,
+        field: &FieldEditor,
+        kind: EntryKind,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name: SharedString = match &field.label {
             Label::Suggested(label) => label.clone().into(),
             Label::Own(_) => "Value".into(),
@@ -303,7 +345,7 @@ impl PassLocker {
                 .into_any_element(),
             Value::Block(input) if field.shown => div()
                 .w_full()
-                .font_family("Consolas")
+                .when(kind != EntryKind::Note, |text| text.font_family("Consolas"))
                 .child(Textarea::new(input).aria_label(name))
                 .into_any_element(),
             Value::Block(_) => row()
@@ -340,7 +382,7 @@ impl PassLocker {
             welcome(
                 IconName::Braces,
                 "No secrets yet",
-                "For API keys, tokens, SSH keys, .env files, database logins and whatever else a project needs.",
+                "For cards, Wi-Fi passwords, ID documents and notes, and for API keys, SSH keys, .env files and whatever else a project needs.",
                 cx,
             )
             .child(

@@ -4,7 +4,10 @@
   const GAP = 4;
   const BORDERS = 2;
   const NARROWEST_FIELD = 110;
-  const MOST_SHIFTS = 3;
+  const MOST_SHIFTS = 6;
+  const TALLEST_ROW = 2.5;
+  const WIDEST_PART = 0.6;
+  const EYE_OF_EDGE = CSS.supports("selector(::-ms-reveal)") ? 32 : 0;
   const LIST_WIDTH = 264;
   const ONE_ROW = 42;
   const TALLEST_LIST = 262;
@@ -38,14 +41,7 @@
       }
     }`;
 
-  function isOwnFrame() {
-    try {
-      return window.top.location.origin === location.origin;
-    } catch {
-      return false;
-    }
-  }
-  if (globalThis.passlockerFields || !isOwnFrame()) return;
+  if (globalThis.passlockerFields || !globalThis.passlocker.isOwnFrame()) return;
   globalThis.passlockerFields = true;
 
   const host = document.createElement("div");
@@ -56,14 +52,10 @@
   root.adoptedStyleSheets = [sheet];
 
   const icons = new Map();
+  const gaps = new WeakMap();
   const stop = new AbortController();
   let list;
   let scan;
-  let moving;
-
-  function tellList(type) {
-    chrome.runtime.sendMessage({ type, list: list.id }).catch(() => {});
-  }
 
   function discardList() {
     clearTimeout(list?.idle);
@@ -83,7 +75,7 @@
       const frame = document.createElement("iframe");
       frame.src = `${chrome.runtime.getURL("popup.html")}#${id}`;
       frame.title = "PassLocker";
-      list = { id, frame, isReady: false };
+      list = { id, frame };
       root.append(frame);
     }
     discardLater();
@@ -94,7 +86,7 @@
     list.input = undefined;
     list.frame.classList.remove("open");
     list.frame.blur();
-    if (chrome.runtime?.id) tellList("closed");
+    list.port?.postMessage({ type: "closed" });
     discardLater();
   }
 
@@ -109,12 +101,33 @@
     placeList();
     list.frame.getBoundingClientRect();
     list.frame.classList.add("open");
-    if (list.isReady) startList();
+    if (list.port) startList();
   }
 
   function startList() {
     list.frame.focus();
-    tellList("open");
+    list.port.postMessage({ type: "open", ...globalThis.passlocker.offersFor(list.input) });
+  }
+
+  function onConnect(port) {
+    if (port.name !== list?.id) return;
+    list.port = port;
+    port.onMessage.addListener((message) => {
+      if (list?.port === port) onListMessage(message);
+    });
+    port.onDisconnect.addListener(() => {
+      if (list?.port === port) discardList();
+    });
+    if (list.input) startList();
+  }
+
+  function onListMessage(message) {
+    if (message.type === "close") {
+      closeList();
+    } else if (message.type === "size") {
+      list.height = message.height + BORDERS;
+      placeList();
+    }
   }
 
   function placeList() {
@@ -130,23 +143,98 @@
     frame.style.left = `${Math.max(EDGE, Math.min(field.right, innerWidth - EDGE) - LIST_WIDTH)}px`;
   }
 
-  function isFree(input, x, y) {
-    const top = input.getRootNode().elementFromPoint(x, y);
-    return !top || top === input || top === host || top.contains(input);
+  function rowOf(input, field) {
+    let row = input;
+    while (row.parentElement?.getBoundingClientRect().height <= field.height * TALLEST_ROW) row = row.parentElement;
+    return row;
+  }
+
+  function isReachable(input, field, x) {
+    const y = field.top + field.height / 2;
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return true;
+    const stack = input.getRootNode().elementsFromPoint(x, y);
+    const position = stack.indexOf(input);
+    if (position < 0) return getComputedStyle(input).pointerEvents === "none";
+    const row = rowOf(input, field);
+    const group = !row.parentElement || row.parentElement === document.body ? row : row.parentElement;
+    return stack
+      .slice(0, position)
+      .every(
+        (part) =>
+          part === host ||
+          part.contains(input) ||
+          group.contains(part) ||
+          part.getBoundingClientRect().width < field.width * WIDEST_PART,
+      );
+  }
+
+  function partsBeside(input, field) {
+    const row = rowOf(input, field);
+    return [...row.querySelectorAll("*"), ...(row.parentNode?.children ?? [])]
+      .filter((part) => part !== host && !part.contains(input))
+      .map((part) => part.getBoundingClientRect())
+      .filter(({ width, height }) => width > 0 && height > 0 && width < field.width * WIDEST_PART);
+  }
+
+  function partsAbove(input, field, slot) {
+    const y = (slot.top + slot.bottom) / 2;
+    return [slot.left + 1, (slot.left + slot.right) / 2, slot.right - 1].flatMap((x) => {
+      const stack = input.getRootNode().elementsFromPoint(x, y);
+      return stack
+        .slice(0, Math.max(0, stack.indexOf(input)))
+        .filter((part) => part !== host && !part.contains(input))
+        .map((part) => part.getBoundingClientRect())
+        .filter(({ width }) => width < field.width * WIDEST_PART)
+        .map((part) => (part.width > 0 ? part : slot));
+    });
+  }
+
+  function reservedSpace(input, field) {
+    const style = getComputedStyle(input);
+    const [left, right] = [parseFloat(style.paddingLeft), parseFloat(style.paddingRight)];
+    if (EYE_OF_EDGE && input.type === "password") return right + EYE_OF_EDGE;
+    const isReserved = right >= Math.max(ICON, left) + EDGE && right < field.width / 2;
+    return isReserved ? right : EDGE;
+  }
+
+  function findGap(input) {
+    const field = input.getBoundingClientRect();
+    const middle = field.top + field.height / 2;
+    const beside = partsBeside(input, field);
+    let right = field.right - reservedSpace(input, field);
+    for (let shifts = 0; shifts < MOST_SHIFTS && right - ICON >= field.left + EDGE; shifts++) {
+      const slot = { left: right - ICON, right, top: middle - ICON / 2, bottom: middle + ICON / 2 };
+      const inTheWay = [...beside, ...partsAbove(input, field, slot)].filter(
+        (part) =>
+          part.left - GAP < slot.right &&
+          part.right + GAP > slot.left &&
+          part.top < slot.bottom &&
+          part.bottom > slot.top,
+      );
+      if (inTheWay.length === 0) return field.right - right;
+      right = Math.min(...inTheWay.map((part) => part.left)) - GAP;
+    }
+    return undefined;
   }
 
   function placeIcon(input, icon) {
     const field = input.getBoundingClientRect();
-    const y = field.top + field.height / 2;
-    let x = field.right - EDGE - ICON / 2;
-    for (let shifts = 0; shifts < MOST_SHIFTS && !isFree(input, x, y); shifts++) x -= ICON + EDGE;
-    icon.style.left = `${x - ICON / 2}px`;
-    icon.style.top = `${y - ICON / 2}px`;
+    const gap = gaps.get(input);
+    const left = field.right - (gap ?? EDGE) - ICON;
+    const isShown = gap !== undefined && isReachable(input, field, left + ICON / 2);
+    icon.style.visibility = isShown ? "visible" : "hidden";
+    icon.style.left = `${left}px`;
+    icon.style.top = `${field.top + (field.height - ICON) / 2}px`;
+  }
+
+  function follow() {
+    icons.forEach((icon, input) => placeIcon(input, icon));
+    placeList();
   }
 
   function place() {
-    icons.forEach((icon, input) => placeIcon(input, icon));
-    placeList();
+    icons.forEach((_, input) => gaps.set(input, findGap(input)));
+    follow();
   }
 
   function createIcon(input) {
@@ -203,6 +291,7 @@
     changes.disconnect();
     clearTimeout(scan);
     chrome.runtime?.onMessage?.removeListener(onMessage);
+    chrome.runtime?.onConnect?.removeListener(onConnect);
     discardList();
     icons.clear();
     host.remove();
@@ -210,19 +299,7 @@
   }
 
   function onMessage(message) {
-    if (message.type === "remove") {
-      remove();
-    } else if (!list || message.list !== list.id) {
-      return;
-    } else if (message.type === "ready") {
-      list.isReady = true;
-      if (list.input) startList();
-    } else if (message.type === "close") {
-      closeList();
-    } else if (message.type === "size") {
-      list.height = message.height + BORDERS;
-      placeList();
-    }
+    if (message.type === "remove" && message.id === "login-fields") remove();
   }
 
   function prepareAt(event) {
@@ -231,11 +308,16 @@
   }
 
   const scanSoon = () => (scan ??= setTimeout(update, SCAN_PAUSE));
-  const placeSoon = () =>
-    (moving ??= requestAnimationFrame(() => {
-      moving = undefined;
-      place();
-    }));
+  function soon(action) {
+    let next;
+    return () => {
+      next ??= requestAnimationFrame(() => {
+        next = undefined;
+        action();
+      });
+    };
+  }
+  const placeSoon = soon(place);
   const changes = new MutationObserver(scanSoon);
   changes.observe(document, {
     subtree: true,
@@ -247,8 +329,10 @@
   function on(name, listener, options) {
     addEventListener(name, listener, { capture: true, signal: stop.signal, ...options });
   }
-  on("scroll", placeSoon, { passive: true });
+  on("scroll", soon(follow), { passive: true });
+  on("input", placeSoon, { passive: true });
   on("resize", placeSoon);
+  on("pagehide", discardList);
   on("DOMContentLoaded", update);
   on("load", scanSoon);
   on("focusin", scanSoon);
@@ -262,6 +346,7 @@
     if (event.key === "Escape") closeList();
   });
   chrome.runtime.onMessage.addListener(onMessage);
+  chrome.runtime.onConnect.addListener(onConnect);
 
   update();
 })();

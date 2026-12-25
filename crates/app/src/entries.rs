@@ -16,7 +16,7 @@ use gpui_kit::{
     *,
 };
 use vault_core::{
-    Entry, EntryId, EntryKind, FieldKind, Secret, Source,
+    Attachment, Entry, EntryId, EntryKind, FieldKind, Secret, Source,
     import::site,
     otp::{self, OtpAccount, OtpConfig},
     unix_now,
@@ -25,7 +25,8 @@ use vault_core::{
 use crate::{
     app::{Main, NAVIGATION_WIDTH, PassLocker, Screen, Section},
     browsers, drag,
-    groups::{GridRow, Place},
+    files::size_label,
+    groups::{GridRow, Place, title_row},
     secrets::{FieldEditor, edit_fields, kind_tile, line_count, read_fields},
     widgets::{
         card, choice, empty_state, heading, hint, labeled, letter_tile, read_secret, row,
@@ -36,7 +37,7 @@ use crate::{
 pub const PAGE_PADDING: Pixels = px(24.);
 pub const CARD_GAP: Pixels = px(12.);
 const CARD_HEIGHT: Pixels = px(130.);
-const HIDDEN: &str = "••••••••••••";
+pub const HIDDEN: &str = "••••••••••••";
 const OLD_PASSWORDS: usize = 1000;
 
 pub fn columns(window: &Window, narrowest: Pixels) -> (usize, Pixels) {
@@ -65,7 +66,7 @@ fn old_password(index: usize) -> impl Fn(&Entry) -> Option<Secret> {
     }
 }
 
-fn day(seconds: u64) -> String {
+pub fn day(seconds: u64) -> String {
     i64::try_from(seconds)
         .ok()
         .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
@@ -119,6 +120,7 @@ pub struct Editor {
     notes: Entity<TextareaState>,
     otp: Option<OtpConfig>,
     pub fields: Vec<FieldEditor>,
+    pub files: Vec<Attachment>,
     sources: Vec<Source>,
 }
 
@@ -141,7 +143,7 @@ impl Editor {
                 })
             };
         let example = if entry.is_secret() {
-            "e.g. Stripe live"
+            "A name you will recognize"
         } else {
             "e.g. GitHub"
         };
@@ -150,7 +152,7 @@ impl Editor {
         let notes = SharedString::from(entry.notes.expose().to_owned());
         Self {
             title,
-            group: text_input("e.g. GitHub or Project 1", &entry.group, window, cx),
+            group: text_input("e.g. Family or Project 1", &entry.group, window, cx),
             environment: text_input("e.g. Production", &entry.environment, window, cx),
             url: text_input("https://…", &entry.url, window, cx),
             username: text_input("name@example.com", &entry.username, window, cx),
@@ -163,6 +165,7 @@ impl Editor {
             }),
             otp: entry.otp.clone(),
             fields: edit_fields(entry.kind, entry.fields.clone(), window, cx),
+            files: entry.files.clone(),
             sources: entry.sources.clone(),
             kind: entry.kind,
             original: entry,
@@ -181,6 +184,10 @@ impl Editor {
         } else {
             "New password"
         }
+    }
+
+    pub fn id(&self) -> EntryId {
+        self.original.id
     }
 
     pub fn kind(&self) -> EntryKind {
@@ -207,6 +214,7 @@ impl Editor {
         entry.otp = self.otp.clone();
         entry.kind = self.kind;
         entry.fields = read_fields(&self.fields, cx);
+        entry.files.clone_from(&self.files);
         entry.sources.clone_from(&self.sources);
         entry
     }
@@ -232,7 +240,7 @@ impl Editor {
         if self.for_code && entry.otp.is_none() {
             return Err("Enter a secret or choose a QR image.".into());
         }
-        if entry.is_secret() && entry.fields.is_empty() {
+        if entry.is_secret() && entry.fields.is_empty() && entry.files.is_empty() {
             return Err("Fill in at least one of the fields.".into());
         }
         if entry.title.is_empty() {
@@ -370,6 +378,27 @@ impl PassLocker {
                 if !for_code && !for_secret {
                     main.section = Section::Passwords;
                 }
+                main.selected = None;
+                main.editor = Some(editor);
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn save_generated(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_editor(window, cx, move |this, window, cx| {
+            let Some(main) = this.main() else { return };
+            let Some(generated) = main.vault.data.generated.get(index).cloned() else {
+                return;
+            };
+            let Ok(mut entry) = Entry::new(generated.website.clone(), unix_now()) else {
+                return;
+            };
+            entry.url = format!("https://{}", generated.website);
+            entry.password = generated.password;
+            let editor = Editor::new(entry, true, false, window, cx);
+            if let Some(main) = this.main() {
+                main.section = Section::Passwords;
                 main.selected = None;
                 main.editor = Some(editor);
                 cx.notify();
@@ -559,6 +588,13 @@ impl PassLocker {
         .detach();
     }
 
+    fn toggle_favorite(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+        let is_favorite = |main: &mut Main| Some(main.vault.data.get(id)?.favorite);
+        if let Some(favorite) = self.main().and_then(is_favorite) {
+            self.commit(window, cx, |vault| vault.data.set_favorite(id, !favorite));
+        }
+    }
+
     fn trash_entry(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .commit(window, cx, |vault| vault.data.move_to_trash(id, unix_now()))
@@ -721,7 +757,8 @@ impl PassLocker {
 
         let (columns, width) = columns(window, px(190.));
         let nothing_found = entries.is_empty();
-        let rows = main.grid_rows(&entries, columns);
+        let is_searching = !main.search.read(cx).value().trim().is_empty();
+        let rows = main.grid_rows(&entries, columns, is_searching);
         let sizes = rows
             .iter()
             .map(|row| size(px(0.), row.height(CARD_HEIGHT)))
@@ -738,6 +775,7 @@ impl PassLocker {
                     .unwrap_or_default()
                     .iter()
                     .map(|row| match row {
+                        GridRow::Title(icon, title) => title_row(*icon, title, cx),
                         GridRow::Heading(place) => this.group_heading(main, place, cx),
                         GridRow::Cards(ids) => h_flex()
                             .w_full()
@@ -943,13 +981,7 @@ impl PassLocker {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .font_semibold()
-                                    .child(entry.title.clone()),
-                            )
+                            .child(marked_title(entry, cx))
                             .when(!subtitle.is_empty() && subtitle != entry.title, |names| {
                                 names.child(hint(subtitle, cx).text_xs().w_full().truncate())
                             }),
@@ -1091,7 +1123,23 @@ impl PassLocker {
                             })),
                     )
             } else {
+                let (star, verb) = if entry.favorite {
+                    let star = Icon::new(IconName::StarFill).text_color(cx.theme().warning);
+                    (star, "Remove from favorites")
+                } else {
+                    (Icon::new(IconName::Star), "Add to favorites")
+                };
                 row()
+                    .child(
+                        Button::new("favorite")
+                            .ghost()
+                            .icon(star)
+                            .accessibility_label(verb)
+                            .tooltip(verb)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_favorite(id, window, cx)
+                            })),
+                    )
                     .child(
                         Button::new("edit")
                             .outline()
@@ -1288,7 +1336,9 @@ impl PassLocker {
                     .into_any_element(),
                 _ if shown => div()
                     .w_full()
-                    .font_family("Consolas")
+                    .when(entry.kind != EntryKind::Note, |text| {
+                        text.font_family("Consolas")
+                    })
                     .child(item.value.expose().to_owned())
                     .into_any_element(),
                 FieldKind::Block => text(&format!("{HIDDEN}  {}", line_count(&item.value))),
@@ -1380,6 +1430,24 @@ impl PassLocker {
                     .child(entry.notes.expose().to_owned())
                     .into_any_element(),
                 vec![],
+            ));
+        }
+
+        for (index, file) in entry.files.iter().enumerate() {
+            fields = fields.child(field(
+                format!("File, {}", size_label(file.size())).into(),
+                text(&file.name),
+                vec![
+                    Button::new(("save-file", index))
+                        .ghost()
+                        .icon(IconName::Download)
+                        .accessibility_label(format!("Save a copy of {}", file.name))
+                        .tooltip("Save a copy")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.save_copy(entry_id, index, window, cx)
+                        }))
+                        .into_any_element(),
+                ],
             ));
         }
 
@@ -1530,6 +1598,11 @@ impl PassLocker {
         };
         let is_secret = editor.kind != EntryKind::Login;
         let is_login = !is_secret && !editor.for_code;
+        let with_website = !editor.for_code
+            && (!editor.kind.is_everyday()
+                || editor.kind == EntryKind::Card
+                || !editor.url.read(cx).value().is_empty());
+        let with_note = editor.kind != EntryKind::Note || !editor.notes.read(cx).value().is_empty();
         let password = row()
             .w_full()
             .items_end()
@@ -1576,7 +1649,7 @@ impl PassLocker {
             .when(is_secret, |form| {
                 form.child(self.place_inputs(main, editor, cx))
             })
-            .when(!editor.for_code, |form| {
+            .when(with_website, |form| {
                 form.child(labeled(
                     if is_secret {
                         "Website (optional)"
@@ -1598,14 +1671,36 @@ impl PassLocker {
                 .child(otp)
             })
             .children(is_login.then(|| self.profile_choice(editor, cx)).flatten())
-            .child(
+            .children(with_note.then(|| {
                 v_flex()
                     .w_full()
                     .gap_1()
                     .child(hint("Note", cx))
-                    .child(Textarea::new(&editor.notes).aria_label("Note")),
-            )
+                    .child(Textarea::new(&editor.notes).aria_label("Note"))
+            }))
+            .child(self.file_inputs(editor, cx))
     }
+}
+
+pub fn marked_title(entry: &Entry, cx: &App) -> Div {
+    let mark =
+        |icon: IconName, color: Hsla| Icon::new(icon).size(px(12.)).flex_none().text_color(color);
+    h_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_semibold()
+                .child(entry.title.clone()),
+        )
+        .when(entry.favorite, |title| {
+            title.child(mark(IconName::StarFill, cx.theme().warning))
+        })
+        .when(!entry.files.is_empty(), |title| {
+            title.child(mark(IconName::Paperclip, cx.theme().muted_foreground))
+        })
 }
 
 pub fn centered(content: Div) -> Div {

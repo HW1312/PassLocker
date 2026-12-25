@@ -7,21 +7,29 @@ icon_assets!(
     [
         Blocks,
         Braces,
+        CreditCard,
         Database,
         Dices,
         Download,
         FileCode,
+        IdCard,
+        Keyboard,
         KeyRound,
         LifeBuoy,
         Lock,
+        Paperclip,
         Pencil,
         QrCode,
         Server,
         ShieldCheck,
+        Star,
+        StarFill,
+        StickyNote,
         Terminal,
         Ticket,
         Trash,
-        Undo2
+        Undo2,
+        Wifi
     ]
 );
 

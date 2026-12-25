@@ -1,17 +1,18 @@
 {
   "manifest_version": 3,
   "name": "PassLocker",
-  "version": "1.0.0",
-  "description": "Fills in logins from the PassLocker app on this PC. No account and no server.",
+  "version": "1.1.0",
+  "description": "Fills in and saves logins with the PassLocker app on this PC. No account and no server.",
   "homepage_url": "https://github.com/HW1312/PassLocker",
   "minimum_chrome_version": "130",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjaVaW/zmAqnA4thiD65HaXTEekElbQBdKpdY0i6iCW1P/GK30zkqTkgIeFiejJhTanXUo7y0irJGIcPPUptIWd4tResXqvFlHPCD3T35So7sgshehVSPaB6lWQJaSuXavP4DGJTd1lq6E8AUprX6c1ZFFXiTU0B18OA0Qd/Q+y5AgM+VQjEIKezo+dJBAxdkj4SXt/qDc9/guRX5kSmtcYhXsJb/sYPMVeDxfNYH1q5ioaJka0iIvN0v2ZM0YBn2IHqnKryKXkl73n2oddT+wbUPkZmBEAD/UQmZ91r9Yp/xEZMhKR3ui2GSf89jvb4Oj2Vx5omA2EVK+IVLEyrD6wIDAQAB",
-  "permissions": ["activeTab", "nativeMessaging", "scripting"],
+  "permissions": ["activeTab", "nativeMessaging", "scripting", "storage"],
+  "optional_permissions": ["favicon", "privacy"],
   "optional_host_permissions": ["https://*/*"],
-  "background": { "service_worker": "background.js" },
+  "background": { "service_worker": "background.js", "type": "module" },
   "web_accessible_resources": [
     {
-      "resources": ["popup.html"],
+      "resources": ["popup.html", "offer.html"],
       "matches": ["https://*/*"],
       "use_dynamic_url": true
     }
@@ -26,7 +27,7 @@
     }
   },
   "content_security_policy": {
-    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'"
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'"
   },
   "icons": {
     "16": "icons/16.png",

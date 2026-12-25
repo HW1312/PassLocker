@@ -40,13 +40,18 @@ authenticated data (AAD):
 ## Content
 
 JSON in UTF-8, padded with spaces to a multiple of 4096 bytes:
-`{"entries": [{"id", "kind", "title", "url", "username", "password",
-"old_passwords", "notes", "otp", "fields", "sources", "group", "environment", "created_at", "updated_at", "deleted_at"}],
-"auto_lock_minutes", "allow_screenshots", "check_updates", "browser_extension"}`.
-`kind`, `old_passwords`, `otp`, `fields`, `sources`, `group`, `environment`, `deleted_at`, `auto_lock_minutes`,
-`allow_screenshots`, `check_updates` and `browser_extension` are missing if they are not set. Without `kind` an entry is a
-login. The other kinds, such as `api_key` or `ssh_key`, keep their content in
+`{"entries": [{"id", "kind", "title", "favorite", "url", "username",
+"password", "old_passwords", "notes", "otp", "fields", "files", "sources",
+"group", "environment", "created_at", "updated_at", "deleted_at"}],
+"auto_lock_minutes", "allow_screenshots", "check_updates", "browser_extension",
+"never_save", "generated"}`.
+Except for `id`, `title`, `url`, `username`, `password`, `notes`, `created_at`
+and `updated_at`, all of them are missing if they are not set. Without `kind` an
+entry is a login. The other kinds, such as `card` or `ssh_key`, keep their content in
 `fields`, a list of `{"label", "kind", "value"}` whose `kind` is `text`, `hidden`
 or `block`. `old_passwords` is a list of `{"password", "replaced_at"}`, newest
-first, at most 10. `sources` is a list of `{"browser", "profile", "name"}`. Times are
+first, at most 10. `files` is a list of `{"name", "content"}` with the content in
+Base64 (RFC 4648). `never_save` lists the websites for which the browser
+extension does not offer to save logins, and `generated` the last passwords it
+filled in, as `{"password", "website", "created_at"}`. `sources` is a list of `{"browser", "profile", "name"}`. Times are
 seconds since 1970.

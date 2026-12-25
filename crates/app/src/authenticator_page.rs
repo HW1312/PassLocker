@@ -1,7 +1,7 @@
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Sizable, StyledExt,
+        ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         h_flex,
         input::Input,
@@ -16,7 +16,7 @@ use vault_core::{Entry, unix_now};
 use crate::{
     app::{Main, PassLocker, Section},
     drag,
-    entries::{CARD_GAP, PAGE_PADDING, centered, columns, page},
+    entries::{CARD_GAP, PAGE_PADDING, centered, columns, marked_title, page},
     widgets::{action_tile, heading, hint, row, welcome},
 };
 
@@ -154,13 +154,7 @@ impl PassLocker {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .font_semibold()
-                                        .child(entry.title.clone()),
-                                )
+                                .child(marked_title(entry, cx))
                                 .child(hint(entry.username.clone(), cx).w_full().truncate()),
                         )
                         .child(

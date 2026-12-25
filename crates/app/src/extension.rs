@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vault_core::{Entry, EntryId, Secret, Website, unix_now};
+use vault_core::{Entry, EntryId, Novelty, Secret, SubmittedLogin, Website, unix_now};
 use windows::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, PROCESS_CREATION_FLAGS};
 
 use crate::{
@@ -59,6 +59,34 @@ enum Message {
         id: EntryId,
         field: Part,
     },
+    Check(Submitted),
+    Save {
+        #[serde(flatten)]
+        login: Submitted,
+        #[serde(default)]
+        replace: Option<EntryId>,
+    },
+    NeverSave {
+        url: String,
+    },
+    Generate {
+        url: String,
+        #[serde(default)]
+        longest: Option<usize>,
+    },
+}
+
+impl Message {
+    fn is_quiet(&self) -> bool {
+        matches!(self, Self::Find { quiet: true, .. } | Self::Check(_))
+    }
+}
+
+#[derive(Deserialize)]
+struct Submitted {
+    url: String,
+    username: String,
+    password: Secret,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -67,6 +95,16 @@ enum Part {
     Username,
     Password,
     Code,
+}
+
+impl Submitted {
+    fn on<'a>(&'a self, website: &'a Website) -> SubmittedLogin<'a> {
+        SubmittedLogin {
+            website,
+            username: self.username.trim(),
+            password: &self.password,
+        }
+    }
 }
 
 impl Part {
@@ -122,6 +160,11 @@ enum Answer {
     Logins { logins: Vec<Login> },
     Filled { values: BTreeMap<Part, Secret> },
     Copied,
+    Known,
+    Unsaved { logins: Vec<Login> },
+    Saved,
+    NotSaved,
+    Generated { password: Secret },
 }
 
 impl Answer {
@@ -314,7 +357,7 @@ impl PassLocker {
             return Answer::TurnedOff;
         }
         if !allowed {
-            if !matches!(question.message, Message::Find { quiet: true, .. }) {
+            if !question.message.is_quiet() {
                 self.ask_to_allow(question.browser.clone(), window, cx);
             }
             return Answer::NotAllowed;
@@ -351,6 +394,61 @@ impl PassLocker {
                 self.note_activity();
                 Answer::Copied
             }
+            Message::Check(login) => {
+                let Some(website) = Website::parse(&login.url) else {
+                    return Answer::NotFound;
+                };
+                let data = &main.vault.data;
+                match data.novelty_of(&login.on(&website)) {
+                    Novelty::Known => Answer::Known,
+                    Novelty::New => Answer::Unsaved { logins: vec![] },
+                    Novelty::Changed(ids) => {
+                        let changed = ids.into_iter().filter_map(|id| data.get(id));
+                        Answer::Unsaved {
+                            logins: changed.map(Login::of).collect(),
+                        }
+                    }
+                }
+            }
+            Message::Save { login, replace } => {
+                let Some(website) = Website::parse(&login.url) else {
+                    return Answer::NotFound;
+                };
+                self.note_activity();
+                let saved = self.commit(window, cx, |vault| {
+                    let login = login.on(&website);
+                    match replace {
+                        Some(id) => vault.data.change_password(*id, &login, unix_now()),
+                        None => vault.data.save_login(&login, unix_now()).map(drop),
+                    }
+                });
+                saved.map_or(Answer::NotSaved, |()| Answer::Saved)
+            }
+            Message::NeverSave { url } => {
+                let Some(website) = Website::parse(url) else {
+                    return Answer::NotFound;
+                };
+                let saved = self.commit(window, cx, |vault| {
+                    vault.data.never_save_for(&website);
+                    Ok(())
+                });
+                saved.map_or(Answer::NotSaved, |()| Answer::Saved)
+            }
+            Message::Generate { url, longest } => {
+                let Some(website) = Website::parse(url) else {
+                    return Answer::NotFound;
+                };
+                let Ok(password) = main.generator.generate_up_to(*longest) else {
+                    return Answer::NotFound;
+                };
+                self.note_activity();
+                let kept = self.commit(window, cx, |vault| {
+                    let now = unix_now();
+                    vault.data.remember_generated(&password, &website, now);
+                    Ok(())
+                });
+                kept.map_or(Answer::NotSaved, |()| Answer::Generated { password })
+            }
         }
     }
 
@@ -367,7 +465,7 @@ impl PassLocker {
             let browser = browser.clone();
             alert
                 .confirm()
-                .title(format!("Let {name} fill in logins?"))
+                .title(format!("Let {name} fill in and save logins?"))
                 .description(format!(
                     "Only allow this if you just clicked the PassLocker extension. It applies until {name} or PassLocker is closed. The request comes from {path}"
                 ))
@@ -390,7 +488,7 @@ impl PassLocker {
         card(cx)
             .child(div().font_semibold().child("Browser extension"))
             .child(hint(
-                "Lets the PassLocker extension for Chrome, Edge and Brave fill in your logins. It only gets the login you click, only on the website it belongs to, and only while PassLocker is unlocked. PassLocker asks you once each time the browser was restarted.",
+                "Lets the PassLocker extension for Chrome, Edge and Brave fill in your logins and save new ones. It only gets the login you click, only on the website it belongs to, and only while PassLocker is unlocked. PassLocker asks you once each time the browser was restarted.",
                 cx,
             ))
             .child(
@@ -411,5 +509,28 @@ impl PassLocker {
                         .on_click(|_, _, cx| cx.open_url(STORE)),
                 ),
             )
+            .when(!main.vault.data.never_save.is_empty(), |card| {
+                let websites = main.vault.data.never_save.join(", ");
+                card.child(
+                    row()
+                        .w_full()
+                        .child(
+                            hint(format!("Never asks to save on: {websites}"), cx)
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(
+                            Button::new("ask-again")
+                                .outline()
+                                .label("Ask again")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit(window, cx, |vault| {
+                                        vault.data.never_save.clear();
+                                        Ok(())
+                                    });
+                                })),
+                        ),
+                )
+            })
     }
 }

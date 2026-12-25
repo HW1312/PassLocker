@@ -1,4 +1,4 @@
-use url::{Host, Url};
+use url::{Host, Position, Url};
 
 use crate::{Entry, VaultData};
 
@@ -44,6 +44,14 @@ impl Website {
         }
     }
 
+    pub fn host(&self) -> String {
+        without_www(self.0.host_str().unwrap_or_default()).to_owned()
+    }
+
+    pub fn origin(&self) -> String {
+        self.0[..Position::BeforePath].to_owned()
+    }
+
     fn is_this_computer(&self) -> bool {
         match self.0.host() {
             Some(Host::Domain(name)) => name == "localhost",
@@ -68,6 +76,7 @@ impl VaultData {
         found.sort_by_cached_key(|(fit, entry)| {
             (
                 *fit,
+                !entry.favorite,
                 entry.title.to_lowercase(),
                 entry.username.to_lowercase(),
             )

@@ -64,6 +64,7 @@ impl Place {
 }
 
 pub enum GridRow {
+    Title(IconName, &'static str),
     Heading(Place),
     Cards(Vec<EntryId>),
 }
@@ -71,20 +72,37 @@ pub enum GridRow {
 impl GridRow {
     pub fn height(&self, card: Pixels) -> Pixels {
         match self {
-            Self::Heading(_) => HEADING_HEIGHT,
+            Self::Title(..) | Self::Heading(_) => HEADING_HEIGHT,
             Self::Cards(_) => card + CARD_GAP,
         }
     }
 }
 
 impl Main {
-    pub fn grid_rows(&self, entries: &[&Entry], columns: usize) -> Vec<GridRow> {
+    pub fn grid_rows(
+        &self,
+        entries: &[&Entry],
+        columns: usize,
+        is_searching: bool,
+    ) -> Vec<GridRow> {
         let cards = |entries: &[&Entry]| {
             entries
                 .chunks(columns)
                 .map(|row| GridRow::Cards(row.iter().map(|entry| entry.id).collect()))
                 .collect::<Vec<_>>()
         };
+        let favorites = entries.partition_point(|entry| entry.favorite);
+        if self.section == Section::Passwords
+            && !is_searching
+            && (1..entries.len()).contains(&favorites)
+        {
+            let (favorites, others) = entries.split_at(favorites);
+            return std::iter::once(GridRow::Title(IconName::StarFill, "Favorites"))
+                .chain(cards(favorites))
+                .chain([GridRow::Title(IconName::KeyRound, "Others")])
+                .chain(cards(others))
+                .collect();
+        }
         let with_headings = self.section == Section::Secrets
             && entries.iter().any(|entry| {
                 (self.group.is_none() && !entry.group.is_empty()) || !entry.environment.is_empty()
@@ -100,6 +118,22 @@ impl Main {
             })
             .collect()
     }
+}
+
+pub fn title_row(icon: IconName, title: &'static str, cx: &App) -> AnyElement {
+    h_flex()
+        .w_full()
+        .h(HEADING_HEIGHT)
+        .pb_2()
+        .px(PAGE_PADDING)
+        .gap_2()
+        .child(
+            Icon::new(icon)
+                .size_4()
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(div().font_semibold().child(title))
+        .into_any_element()
 }
 
 impl PassLocker {
@@ -236,6 +270,8 @@ impl PassLocker {
             .into_iter()
             .chain(used)
             .collect();
+        let with_environment =
+            !editor.kind().is_everyday() || !editor.environment.read(cx).value().is_empty();
         h_flex()
             .w_full()
             .items_start()
@@ -247,13 +283,15 @@ impl PassLocker {
                 groups,
                 cx,
             ))
-            .child(suggested(
-                "Environment (optional)",
-                "environment",
-                &editor.environment,
-                environments,
-                cx,
-            ))
+            .children(with_environment.then(|| {
+                suggested(
+                    "Environment (optional)",
+                    "environment",
+                    &editor.environment,
+                    environments,
+                    cx,
+                )
+            }))
     }
 }
 

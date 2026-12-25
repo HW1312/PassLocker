@@ -4,7 +4,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
-        button::Button,
+        button::{Button, ButtonVariants},
         h_flex,
         input::{Input, InputEvent, InputState},
         v_flex,
@@ -18,17 +18,26 @@ use crate::{
     app::{Main, PassLocker, Screen},
     assets::LOGO,
     entries::{Picture, in_sentence},
-    platform::{self, Foreground},
+    platform,
+    typing::{self, Foreground},
     widgets::{card, choice, error_line, hint, row, text_input},
 };
 
 actions!(
     quick_search,
-    [Previous, Next, CopyMain, CopyUsername, CopyCode, Dismiss]
+    [
+        Previous,
+        Next,
+        CopyMain,
+        CopyUsername,
+        CopyCode,
+        TypeIn,
+        Dismiss
+    ]
 );
 
 const KEYS: &str = "QuickSearch > Input";
-const WIDTH: Pixels = px(600.);
+const WIDTH: Pixels = px(660.);
 const BAR: Pixels = px(60.);
 const ROW: Pixels = px(52.);
 const FOOTER: Pixels = px(36.);
@@ -39,6 +48,8 @@ const ELSEWHERE: u8 = 4;
 const FROM_TOP: f32 = 0.24;
 const RECENT_KEPT: usize = 5;
 const SHOW_RESULT_FOR: Duration = Duration::from_millis(1400);
+const SHOW_PROBLEM_FOR: Duration = Duration::from_millis(3500);
+const TYPE_IN: &str = "ctrl-shift-enter";
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -49,6 +60,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", CopyMain, Some(KEYS)),
         KeyBinding::new("ctrl-enter", CopyUsername, Some(KEYS)),
         KeyBinding::new("shift-enter", CopyCode, Some(KEYS)),
+        KeyBinding::new(TYPE_IN, TypeIn, Some(KEYS)),
         KeyBinding::new("escape", Dismiss, Some(KEYS)),
     ]);
 }
@@ -163,8 +175,11 @@ impl PassLocker {
     }
 
     pub fn open_quick_search(&mut self, cx: &mut Context<Self>) {
-        let Some(main) = self.main() else { return };
+        let Screen::Main(main) = &self.screen else {
+            return;
+        };
         let block_capture = !main.vault.data.allow_screenshots;
+        let rows = find(&main.vault.data, "", &self.quick.recent).len();
         self.note_activity();
         let display = DisplayId::from(platform::display_with_mouse());
         let screen = cx
@@ -173,7 +188,7 @@ impl PassLocker {
             .find(|screen| screen.id() == display)
             .or_else(|| cx.primary_display());
         let screen_id = screen.as_ref().map(|screen| screen.id());
-        let height = height(self.quick.recent.len(), false);
+        let height = height(rows, false);
         let bounds = screen.map(|screen| {
             let area = screen.visible_bounds();
             let left = area.left() + (area.size.width - WIDTH) / 2.;
@@ -217,18 +232,21 @@ impl PassLocker {
     }
 }
 
-enum Copied {
-    Yes(String),
-    No(String),
+enum Outcome {
+    Typing,
+    Done(String, &'static str),
+    Failed(String),
 }
 
 struct Hit {
     id: EntryId,
     title: String,
+    favorite: bool,
     subtitle: String,
     profiles: String,
     picture: Picture,
     actions: Vec<(&'static str, String)>,
+    can_be_typed: bool,
 }
 
 impl Hit {
@@ -246,10 +264,12 @@ impl Hit {
         Some(Self {
             id,
             title: entry.title.clone(),
+            favorite: entry.favorite,
             subtitle: subtitle(entry),
             profiles: profiles(entry),
             picture: Picture::of(main, entry),
             actions,
+            can_be_typed: !typed_parts(entry).is_empty(),
         })
     }
 }
@@ -259,7 +279,7 @@ struct Quick {
     input: Entity<InputState>,
     hits: Vec<Hit>,
     selected: usize,
-    copied: Option<Copied>,
+    outcome: Option<Outcome>,
     was_active: bool,
     _subscriptions: [Subscription; 2],
 }
@@ -275,7 +295,7 @@ impl Quick {
         let active = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.was_active = true;
-            } else if this.was_active && this.copied.is_none() {
+            } else if this.was_active && this.outcome.is_none() {
                 this.close(false, window, cx);
             }
         });
@@ -285,7 +305,7 @@ impl Quick {
             input,
             hits: Vec::new(),
             selected: 0,
-            copied: None,
+            outcome: None,
             was_active: false,
             _subscriptions: [typed, active],
         };
@@ -315,7 +335,7 @@ impl Quick {
     }
 
     fn fit(&self, window: &mut Window, cx: &App) {
-        let height = if self.copied.is_some() {
+        let height = if self.outcome.is_some() {
             BAR + BORDER * 2.
         } else {
             height(self.hits.len(), self.is_searching(cx))
@@ -335,7 +355,7 @@ impl Quick {
     }
 
     fn copy(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
-        if self.copied.is_some() {
+        if self.outcome.is_some() {
             return;
         }
         let Some(id) = self.hits.get(self.selected).map(|hit| hit.id) else {
@@ -352,14 +372,66 @@ impl Quick {
             app.quick.remember(id);
             app.copy_quietly(value.expose())
         });
-        self.copied = Some(match copied {
-            Ok(()) => Copied::Yes(format!("{label} copied")),
-            Err(error) => Copied::No(format!("Copying failed: {}", error.message())),
-        });
-        self.fit(window, cx);
         self.app.update(cx, |app, cx| app.return_to_previous(cx));
+        let outcome = match copied {
+            Ok(()) => Outcome::Done(format!("{label} copied"), "Cleared in 30 seconds"),
+            Err(error) => Outcome::Failed(format!("Copying failed: {}", error.message())),
+        };
+        self.finish(outcome, window, cx);
+    }
+
+    fn type_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.outcome.is_some() {
+            return;
+        }
+        let Some(id) = self.hits.get(self.selected).map(|hit| hit.id) else {
+            return;
+        };
+        let Screen::Main(main) = &self.app.read(cx).screen else {
+            return;
+        };
+        let parts = main.vault.data.get(id).map(typed_parts).unwrap_or_default();
+        if parts.is_empty() {
+            return;
+        }
+        let target = self.app.update(cx, |app, _| {
+            app.note_activity();
+            app.quick.remember(id);
+            app.quick.return_to.take()
+        });
+        let Some(target) = target else {
+            let problem = "Open the quick search from the program you want to type into";
+            self.finish(Outcome::Failed(problem.into()), window, cx);
+            return;
+        };
+        self.outcome = Some(Outcome::Typing);
+        self.fit(window, cx);
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(SHOW_RESULT_FOR).await;
+            let typed = cx
+                .background_spawn(async move { typing::type_into(target, &parts) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let outcome = match typed {
+                    Ok(()) => Outcome::Done("Typed in".into(), "Check it, then press Enter"),
+                    Err(problem) => Outcome::Failed(problem.into()),
+                };
+                this.finish(outcome, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish(&mut self, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        let show_for = match outcome {
+            Outcome::Failed(_) => SHOW_PROBLEM_FOR,
+            Outcome::Typing | Outcome::Done(..) => SHOW_RESULT_FOR,
+        };
+        self.outcome = Some(outcome);
+        self.fit(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(show_for).await;
             this.update_in(cx, |this, window, cx| this.close(false, window, cx))
                 .ok();
         })
@@ -403,14 +475,28 @@ impl Quick {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(hit.title.clone()),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(hit.title.clone()),
+                            )
+                            .when(hit.favorite, |title| {
+                                title.child(
+                                    Icon::new(IconName::StarFill)
+                                        .size(px(12.))
+                                        .flex_none()
+                                        .text_color(cx.theme().warning),
+                                )
+                            }),
                     )
                     .child(hint(hit.subtitle.clone(), cx).truncate()),
             )
             .children(action)
+            .children((selected && hit.can_be_typed).then(|| self.type_button(cx)))
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if this.selected != index {
                     this.selected = index;
@@ -423,8 +509,23 @@ impl Quick {
             }))
     }
 
+    fn type_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("quick-type")
+            .ghost()
+            .small()
+            .icon(IconName::Keyboard)
+            .accessibility_label("Type in")
+            .tooltip("Type it into the program behind")
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.type_in(window, cx);
+            }))
+    }
+
     fn footer(&self, cx: &App) -> Div {
-        let actions = self.hits.get(self.selected).map(|hit| &hit.actions);
+        let selected = self.hits.get(self.selected);
+        let actions = selected.map(|hit| &hit.actions);
+        let can_be_typed = selected.is_some_and(|hit| hit.can_be_typed);
         let known = actions
             .into_iter()
             .flatten()
@@ -438,6 +539,9 @@ impl Quick {
             .border_t_1()
             .border_color(cx.theme().border)
             .children(known)
+            .when(can_be_typed, |footer| {
+                footer.child(key_hint("Ctrl+Shift+Enter", "type in".into(), cx))
+            })
             .when(self.hits.is_empty() && !self.is_searching(cx), |footer| {
                 footer.child(hint("Type to find a password or secret", cx).text_xs())
             })
@@ -445,15 +549,21 @@ impl Quick {
             .child(key_hint("Esc", "close".into(), cx))
     }
 
-    fn result(&self, copied: &Copied, cx: &App) -> impl IntoElement + use<> {
-        let (icon, color, text, note) = match copied {
-            Copied::Yes(text) => (
+    fn result(&self, outcome: &Outcome, cx: &App) -> impl IntoElement + use<> {
+        let (icon, color, text, note) = match outcome {
+            Outcome::Typing => (
+                IconName::Keyboard,
+                cx.theme().link,
+                "Typing …",
+                "Do not switch windows",
+            ),
+            Outcome::Done(text, note) => (
                 IconName::CircleCheck,
                 cx.theme().success,
-                text,
-                "Cleared in 30 seconds",
+                text.as_str(),
+                *note,
             ),
-            Copied::No(text) => (IconName::CircleX, cx.theme().danger, text, ""),
+            Outcome::Failed(text) => (IconName::CircleX, cx.theme().danger, text.as_str(), ""),
         };
         h_flex()
             .id("quick-copied")
@@ -465,7 +575,7 @@ impl Quick {
                 div()
                     .flex_1()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(text.clone()),
+                    .child(text.to_owned()),
             )
             .child(hint(note, cx))
     }
@@ -481,8 +591,8 @@ impl Render for Quick {
             .text_color(cx.theme().foreground)
             .border_1()
             .border_color(cx.theme().border);
-        if let Some(copied) = &self.copied {
-            return base.child(self.result(copied, cx));
+        if let Some(outcome) = &self.outcome {
+            return base.child(self.result(outcome, cx));
         }
         let hits: Vec<_> = self
             .hits
@@ -534,6 +644,7 @@ impl Render for Quick {
             .on_action(
                 cx.listener(|this, _: &CopyCode, window, cx| this.copy(Part::Code, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &TypeIn, window, cx| this.type_in(window, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.close(true, window, cx)))
             .child(bar)
             .when(nothing || !self.hits.is_empty(), |base| {
@@ -573,6 +684,19 @@ impl Part {
             }
         }
     }
+}
+
+fn typed_parts(entry: &Entry) -> Vec<Secret> {
+    if entry.is_secret() || entry.is_code_only() {
+        let is_line = |value: &Secret| value.expose().trim_end().lines().count() == 1;
+        let main = Part::Main.of(entry).map(|(_, value)| value);
+        return main.filter(is_line).into_iter().collect();
+    }
+    let username = Secret::new(entry.username.as_str());
+    [username, entry.password.clone()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 fn main_field(entry: &Entry) -> Option<(String, Secret)> {
@@ -627,7 +751,14 @@ fn find(data: &VaultData, query: &str, recent: &[EntryId]) -> Vec<EntryId> {
             data.get(**id)
                 .is_some_and(|entry| entry.deleted_at.is_none())
         };
-        return recent.iter().filter(exists).copied().collect();
+        let favorites = data.active().filter(|entry| entry.favorite);
+        let mut favorites: Vec<&Entry> = favorites.collect();
+        favorites.sort_by_cached_key(|entry| entry.title.to_lowercase());
+        let favorites: Vec<EntryId> = favorites.iter().map(|entry| entry.id).collect();
+        let recent = recent.iter().filter(exists).copied();
+        let others = recent.filter(|id| !favorites.contains(id));
+        let shown = favorites.iter().copied().chain(others);
+        return shown.take(MOST_ROWS).collect();
     }
     let mut hits = data.search(&query, false);
     hits.retain(|entry| Part::Main.of(entry).is_some());
@@ -685,7 +816,7 @@ fn key_hint(key: &'static str, action: String, cx: &App) -> Div {
 mod tests {
     use vault_core::{Entry, EntryKind, Field, FieldKind, VaultData, otp::OtpConfig};
 
-    use super::{MOST_ROWS, Part, Shortcut, find, subtitle};
+    use super::{MOST_ROWS, Part, Shortcut, find, subtitle, typed_parts};
 
     fn login(title: &str, username: &str, password: &str) -> Entry {
         let mut entry = Entry::new(title, 1).unwrap();
@@ -775,6 +906,9 @@ mod tests {
         assert!(find(&data, "", &[]).is_empty());
         data.move_to_trash(two, 2).unwrap();
         assert_eq!(find(&data, " ", &[three, two, one]), [three, one]);
+        data.set_favorite(one, true).unwrap();
+        assert_eq!(find(&data, "", &[]), [one]);
+        assert_eq!(find(&data, "", &[three, one]), [one, three]);
     }
 
     #[test]
@@ -806,6 +940,30 @@ mod tests {
         assert_eq!(subtitle(&key), "OAuth client · GitHub");
         key.fields[1].value = "".into();
         assert_eq!(copied(&key), found("Client ID", "id"));
+    }
+
+    #[test]
+    fn only_single_lines_are_typed() {
+        let typed = |entry: &Entry| -> Vec<String> {
+            let parts = typed_parts(entry).into_iter();
+            parts.map(|part| part.expose().to_owned()).collect()
+        };
+        assert_eq!(typed(&login("A", "anna", "pw")), ["anna", "pw"]);
+        assert_eq!(typed(&login("A", "", "pw")), ["pw"]);
+        assert!(typed(&login("A", "", "")).is_empty());
+        let mut code = login("A", "anna", "");
+        code.otp = Some(OtpConfig::from_base32("JBSWY3DPEHPK3PXP").unwrap());
+        assert_eq!(typed(&code)[0].len(), 6);
+        let mut note = login("Note", "", "");
+        note.kind = EntryKind::Note;
+        note.fields = vec![Field {
+            label: "Text".into(),
+            kind: FieldKind::Block,
+            value: "one\ntwo".into(),
+        }];
+        assert!(typed(&note).is_empty());
+        note.fields[0].value = "one\n".into();
+        assert_eq!(typed(&note), ["one\n"]);
     }
 
     #[test]
