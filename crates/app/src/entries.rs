@@ -27,6 +27,7 @@ use crate::{
     browsers, drag,
     files::size_label,
     groups::{GridRow, Place, title_row},
+    removal::{ClosingRow, RemovalNow},
     secrets::{FieldEditor, edit_fields, kind_tile, line_count, read_fields},
     widgets::{
         card, choice, empty_state, heading, hint, labeled, letter_tile, read_secret, row,
@@ -35,8 +36,9 @@ use crate::{
 };
 
 pub const PAGE_PADDING: Pixels = px(24.);
+pub const PAGE_TOP: Pixels = px(14.);
 pub const CARD_GAP: Pixels = px(12.);
-const CARD_HEIGHT: Pixels = px(130.);
+pub const CARD_HEIGHT: Pixels = px(130.);
 pub const HIDDEN: &str = "••••••••••••";
 const OLD_PASSWORDS: usize = 1000;
 
@@ -427,6 +429,7 @@ impl PassLocker {
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_editor(window, cx, |this, window, cx| {
+            this.close_settings_dialog(window, cx);
             if let Some(main) = this.main() {
                 main.selected = None;
                 main.revealed = None;
@@ -648,10 +651,7 @@ impl PassLocker {
                 .cancel_text("Cancel")
                 .on_ok(move |_, window, cx| {
                     this.update(cx, |this, cx| {
-                        this.commit(window, cx, |vault| vault.data.purge(id));
-                        if let Some(main) = this.main() {
-                            main.selected = None;
-                        }
+                        this.purge(id, window, cx);
                     })
                     .ok();
                     true
@@ -696,17 +696,30 @@ impl PassLocker {
         {
             return self.no_passwords(cx).into_any_element();
         }
-        if in_trash && main.vault.data.trashed().next().is_none() {
-            return empty_state(
-                IconName::Trash,
-                "Trash",
-                "Deleted passwords and codes stay here until you delete them permanently.",
-                cx,
-            )
-            .into_any_element();
+        let removal = main.removal_now();
+        if removal.is_some() {
+            window.request_animation_frame();
+        }
+        let is_empty = in_trash && main.vault.data.trashed().next().is_none();
+        if is_empty && removal.is_none_or(RemovalNow::is_gone) {
+            return div()
+                .size_full()
+                .opacity(removal.map_or(1., RemovalNow::appeared))
+                .child(empty_state(
+                    IconName::Trash,
+                    "Trash",
+                    "Deleted passwords and codes stay here until you delete them permanently.",
+                    cx,
+                ))
+                .into_any_element();
         }
 
-        let entries = main.visible(cx);
+        let mut entries = main.visible(cx);
+        let count = entries.len();
+        let removal = removal.filter(|now| now.place <= count);
+        if let (Some(now), Some(removal)) = (removal, &main.removal) {
+            entries.insert(now.place, &removal.entry);
+        }
         let title = match &main.source {
             _ if in_trash => "Trash".to_owned(),
             _ if in_secrets => main.group.clone().unwrap_or_else(|| "Secrets".to_owned()),
@@ -717,10 +730,13 @@ impl PassLocker {
             .w_full()
             .gap_3()
             .px(PAGE_PADDING)
-            .pt(PAGE_PADDING)
+            .pt(PAGE_TOP)
             .pb_4()
             .child(heading(title).min_w_0().truncate())
-            .child(hint(entries.len().to_string(), cx))
+            .child(hint(count.to_string(), cx))
+            .when(is_empty, |header| {
+                header.opacity(removal.map_or(1., |now| 1. - now.closed()))
+            })
             .children(main.group.as_ref().map(|_| {
                 Button::new("rename-group")
                     .ghost()
@@ -759,10 +775,13 @@ impl PassLocker {
         let nothing_found = entries.is_empty();
         let is_searching = !main.search.read(cx).value().trim().is_empty();
         let rows = main.grid_rows(&entries, columns, is_searching);
-        let sizes = rows
+        let mut sizes: Vec<_> = rows
             .iter()
             .map(|row| size(px(0.), row.height(CARD_HEIGHT)))
             .collect();
+        if let (Some(removal), Some(last)) = (removal, sizes.last_mut()) {
+            last.height = removal.last_row(entries.len(), columns, last.height);
+        }
         let grid = v_virtual_list(
             cx.entity(),
             "entry-grid",
@@ -771,12 +790,25 @@ impl PassLocker {
                 let Screen::Main(main) = &this.screen else {
                     return Vec::new();
                 };
-                rows.get(range)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|row| match row {
+                range
+                    .filter_map(|index| Some((index, rows.get(index)?)))
+                    .map(|(index, row)| match row {
                         GridRow::Title(icon, title) => title_row(*icon, title, cx),
                         GridRow::Heading(place) => this.group_heading(main, place, cx),
+                        GridRow::Cards(ids) if let Some(removal) = removal => {
+                            let next = match rows.get(index + 1) {
+                                Some(GridRow::Cards(ids)) => ids.first().copied(),
+                                _ => None,
+                            };
+                            let row = ClosingRow {
+                                ids,
+                                next,
+                                first: index * columns,
+                                columns,
+                                width,
+                            };
+                            this.closing_row(main, removal, row, cx)
+                        }
                         GridRow::Cards(ids) => h_flex()
                             .w_full()
                             .h(CARD_HEIGHT + CARD_GAP)
@@ -807,7 +839,7 @@ impl PassLocker {
             .into_any_element()
     }
 
-    fn entry_card(
+    pub fn entry_card(
         &self,
         main: &Main,
         entry: &Entry,
@@ -1007,24 +1039,30 @@ impl PassLocker {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let (name, content, footer) = if let Some(editor) = &main.editor {
-            let save = div()
+        let border = cx.theme().border;
+        let footer = |button: Button| {
+            div()
                 .flex_none()
                 .px_6()
                 .py_4()
                 .border_t_1()
-                .border_color(cx.theme().border)
-                .child(
-                    Button::new("save")
-                        .primary()
-                        .w_full()
-                        .label("Save")
-                        .on_click(cx.listener(|this, _, window, cx| this.save_editor(window, cx))),
-                );
+                .border_color(border)
+                .child(button.primary().w_full())
+        };
+        let (name, content, footer) = if let Some(editor) = &main.editor {
+            let save = Button::new("save")
+                .label("Save")
+                .on_click(cx.listener(|this, _, window, cx| this.save_editor(window, cx)));
             (
                 SharedString::from(editor.name()),
                 self.editor(main, editor, cx).into_any_element(),
-                Some(save),
+                Some(footer(save)),
+            )
+        } else if let Some((name, content, button)) = self.settings_dialog(main, cx) {
+            (
+                name.into(),
+                content.into_any_element(),
+                Some(footer(button)),
             )
         } else {
             let entry = main.vault.data.get(main.selected?)?;

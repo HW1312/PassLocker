@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, StyledExt, WindowExt,
+        ActiveTheme, Disableable, WindowExt,
         button::{Button, ButtonVariant, ButtonVariants},
+        h_flex,
         notification::Notification,
         spinner::Spinner,
         v_flex,
@@ -22,9 +23,9 @@ use vault_core::{
 use crate::{
     app::{Main, PassLocker, Section},
     browsers::{self, ExportWatch},
-    entries::page,
+    panels::{pair, rows, section, setting, step, wide_page},
     platform,
-    widgets::{card, heading, hint, row},
+    widgets::{hint, row},
 };
 
 #[derive(Default)]
@@ -366,9 +367,9 @@ impl PassLocker {
         }
     }
 
-    fn profile_list(&self, main: &Main, cx: &mut Context<Self>) -> Div {
+    fn profile_rows(&self, main: &Main, cx: &mut Context<Self>) -> Vec<Div> {
         let imported = main.vault.data.sources();
-        let mut list = v_flex().w_full().gap_2();
+        let mut rows = Vec::new();
         for browser in &self.browsers {
             for source in &browser.profiles {
                 let count = imported
@@ -381,11 +382,16 @@ impl PassLocker {
                     format!("{} · {} imported", browser.name, passwords_count(count))
                 };
                 let clicked = source.clone();
-                list = list.child(
+                rows.push(
                     row()
-                        .w_full()
                         .gap_3()
-                        .child(browsers::icon(&self.browsers, browser.name, cx))
+                        .child(
+                            h_flex()
+                                .size_9()
+                                .flex_none()
+                                .justify_center()
+                                .child(browsers::icon(&self.browsers, browser.name, cx)),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -413,17 +419,10 @@ impl PassLocker {
                 );
             }
         }
-        list
+        rows
     }
 
     fn waiting_for_export(&self, watch: &ExportWatch, cx: &mut Context<Self>) -> Div {
-        let step = |number: &'static str, text: String| {
-            row()
-                .w_full()
-                .items_start()
-                .child(div().flex_none().child(number))
-                .child(div().flex_1().min_w_0().child(text))
-        };
         let page = watch.password_page;
         v_flex()
             .w_full()
@@ -437,16 +436,19 @@ impl PassLocker {
                     )),
             )
             .child(step(
-                "1.",
+                1,
                 format!("Click the address bar and press Ctrl+V, then Enter. Already copied: {page}"),
+                cx,
             ))
             .child(step(
-                "2.",
-                "Export the passwords there and confirm with Windows. If the option is missing, this profile has no saved passwords.".into(),
+                2,
+                "Export the passwords there and confirm with Windows. If the option is missing, this profile has no saved passwords.",
+                cx,
             ))
             .child(step(
-                "3.",
-                "Save the file to Downloads, the desktop or Documents. PassLocker finds it on its own.".into(),
+                3,
+                "Save the file to Downloads, the desktop or Documents. PassLocker finds it on its own.",
+                cx,
             ))
             .child(
                 row()
@@ -455,11 +457,12 @@ impl PassLocker {
             )
             .child(
                 row()
+                    .flex_wrap()
                     .child(
                         Button::new("copy-page")
                             .outline()
                             .icon(IconName::Copy)
-                            .label("Copy address again")
+                            .label("Copy address")
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(page.to_owned()))
                             }),
@@ -467,7 +470,7 @@ impl PassLocker {
                     .child(
                         Button::new("pick-csv")
                             .outline()
-                            .label("Choose file yourself …")
+                            .label("Choose file …")
                             .on_click(cx.listener(|this, _, window, cx| this.pick_csv(window, cx))),
                     )
                     .child(
@@ -482,14 +485,38 @@ impl PassLocker {
             )
     }
 
-    pub fn import_page(&self, main: &Main, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn import_page(
+        &self,
+        main: &Main,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let from_browser = self.browser_import(main, cx);
+        let from_phone = self.phone_import(main, cx);
+        let afterwards = hint(
+            "Check that everything arrived here before you delete the passwords in your browser. Delete the QR images too, they contain your OTP secrets.",
+            cx,
+        );
+        wide_page(
+            "import",
+            None,
+            v_flex()
+                .w_full()
+                .gap_4()
+                .child(pair(from_browser, from_phone, window))
+                .child(afterwards.px_1()),
+        )
+    }
+
+    fn browser_import(&self, main: &Main, cx: &mut Context<Self>) -> Div {
         let state = &main.import;
-        let mut csv = card(cx)
-            .child(div().font_semibold().child("Passwords from your browser"))
-            .child(hint(
-                "Browsers only hand out passwords after you confirm it there. PassLocker opens the profile and then imports the export.",
-                cx,
-            ));
+        let mut items = vec![setting(
+            IconName::Globe,
+            "Passwords from your browser",
+            "Browsers only hand them out after you confirm it there. PassLocker opens the profile and then imports the export.",
+            None,
+            cx,
+        )];
         if let Some(CsvPreview {
             path,
             rows: preview,
@@ -498,7 +525,8 @@ impl PassLocker {
         {
             let new = preview.count(ImportStatus::New);
             let conflicts = preview.count(ImportStatus::Conflict);
-            csv = csv
+            let preview = v_flex()
+                .gap_3()
                 .children(source.as_ref().map(|source| {
                     row()
                         .child(browsers::icon(&self.browsers, &source.browser, cx))
@@ -530,10 +558,12 @@ impl PassLocker {
                             cx.listener(|this, _, _, cx| this.cancel_csv(cx)),
                         )),
                 );
+            items.push(preview);
         } else if let Some(watch) = &self.export_watch {
-            csv = csv.child(self.waiting_for_export(watch, cx));
+            items.push(self.waiting_for_export(watch, cx));
         } else {
-            csv = csv.child(self.profile_list(main, cx)).child(
+            items.extend(self.profile_rows(main, cx));
+            items.push(
                 row().child(
                     Button::new("pick-csv")
                         .outline()
@@ -544,7 +574,8 @@ impl PassLocker {
             );
         }
         if let Some(path) = &self.leftover {
-            csv = csv
+            let leftover = v_flex()
+                .gap_3()
                 .child(
                     div()
                         .text_color(cx.theme().warning)
@@ -562,16 +593,21 @@ impl PassLocker {
                             ),
                     ),
                 );
+            items.push(leftover);
         }
+        section("Browser", None, rows(items, cx), cx)
+    }
 
+    fn phone_import(&self, main: &Main, cx: &mut Context<Self>) -> Div {
+        let about = setting(
+            IconName::QrCode,
+            "Codes from Google Authenticator",
+            "With images of its export QR codes.",
+            None,
+            cx,
+        );
         let mut warnings_hint = None;
-        let mut otp = card(cx)
-            .child(div().font_semibold().child("Codes from Google Authenticator"))
-            .child(hint(
-                "In the app, choose “Transfer accounts → Export accounts” and get the QR codes onto your PC as images. You can choose several images at once. Delete the images afterwards, they contain your OTP secrets.",
-                cx,
-            ));
-        let preview = &state.otp;
+        let preview = &main.import.otp;
         let changes = preview
             .matched
             .iter()
@@ -585,7 +621,8 @@ impl PassLocker {
                 cx,
             ));
         }
-        otp = otp
+        let found = v_flex()
+            .gap_3()
             .children(preview.matched.iter().map(|(account, target)| {
                 let effect = match target {
                     OtpTarget::Attach(id) => format!(
@@ -653,20 +690,23 @@ impl PassLocker {
                         ))
                     }),
             );
-        page("import").child(
+        let steps = (!started).then(|| {
             v_flex()
-                .w_full()
-                .max_w(px(640.))
-                .gap_4()
-                .p_6()
-                .child(heading("Import"))
-                .child(csv)
-                .child(otp)
-                .child(hint(
-                    "Only delete the passwords in your browser after you have checked that everything arrived here.",
+                .gap_3()
+                .child(step(
+                    1,
+                    "In the app, choose “Transfer accounts → Export accounts”.",
                     cx,
-                )),
-        )
+                ))
+                .child(step(2, "Get the QR codes onto your PC as images.", cx))
+                .child(step(
+                    3,
+                    "Choose them here, several at once if you like.",
+                    cx,
+                ))
+        });
+        let items: Vec<Div> = std::iter::once(about).chain(steps).chain([found]).collect();
+        section("Authenticator", None, rows(items, cx), cx)
     }
 
     #[cfg(feature = "ui-driver")]

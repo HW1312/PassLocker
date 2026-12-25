@@ -1,10 +1,14 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     assets::IconName,
     component::{
-        Icon, StyledExt, WindowExt,
+        ActiveTheme, WindowExt,
         button::{Button, ButtonVariant, ButtonVariants},
+        h_flex,
         notification::Notification,
         switch::Switch,
     },
@@ -13,19 +17,97 @@ use gpui_kit::{
 };
 
 use crate::{
-    app::{Main, PassLocker},
+    app::{Main, PassLocker, Screen, nav_content},
     installer,
+    panels::{rows, section, setting},
+    platform,
     setup_window::{Job, SetupWindow},
-    update::{self, Release},
-    widgets::{card, hint, row},
+    update::{self, Release, Transfer},
 };
 
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const SHOW_DOWNLOAD_AT_LEAST: Duration = Duration::from_millis(900);
+const SHOW_FULL: Duration = Duration::from_millis(350);
+const CATCHING_UP: f32 = 0.12;
+const UPDATE_WIDTH: Pixels = px(167.);
+
+struct Download {
+    transfer: Arc<Transfer>,
+    shown: f32,
+    drawn: Instant,
+    arrived: bool,
+    _work: Task<()>,
+}
+
+impl Download {
+    fn part(&self) -> f32 {
+        if self.arrived {
+            1.
+        } else {
+            self.transfer.part().unwrap_or(0.)
+        }
+    }
+
+    fn bar(&self, id: &'static str, cx: &App) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let part = self.shown;
+        let progress = if self.arrived || self.transfer.part().is_some() {
+            format!("{:.0}%", part * 100.)
+        } else {
+            format!("{} MB", self.transfer.megabytes())
+        };
+        let line = |color: Hsla| {
+            h_flex()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(UPDATE_WIDTH)
+                .h_full()
+                .px(px(10.))
+                .gap_2()
+                .text_sm()
+                .text_color(color)
+                .child(nav_content(IconName::Download, "Downloading".into()))
+                .child(progress.clone())
+        };
+        div()
+            .id(id)
+            .role(Role::ProgressIndicator)
+            .aria_label("Downloading the update")
+            .relative()
+            .w(UPDATE_WIDTH)
+            .h_8()
+            .flex_none()
+            .rounded(theme.radius)
+            .overflow_hidden()
+            .bg(theme.primary.opacity(0.22))
+            .child(line(theme.foreground))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .h_full()
+                    .w(UPDATE_WIDTH * part)
+                    .overflow_hidden()
+                    .bg(theme.primary)
+                    .child(line(theme.primary_foreground)),
+            )
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        self.transfer.cancel();
+    }
+}
 
 pub struct Updates {
     pub installed: bool,
     available: Option<Release>,
     checking: bool,
+    download: Option<Download>,
+    setup: Option<Arc<[u8]>>,
     last_check: Option<Instant>,
 }
 
@@ -35,6 +117,8 @@ impl Default for Updates {
             installed: installer::is_installed(),
             available: None,
             checking: false,
+            download: None,
+            setup: None,
             last_check: None,
         }
     }
@@ -93,7 +177,7 @@ impl PassLocker {
     }
 
     fn check_for_updates(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.updates.checking {
+        if self.updates.checking || self.updates.download.is_some() {
             return;
         }
         self.updates.checking = true;
@@ -106,6 +190,9 @@ impl PassLocker {
                 cx.notify();
                 let message = match result {
                     Ok(Some(release)) => {
+                        if this.updates.available.as_ref() != Some(&release) {
+                            this.updates.setup = None;
+                        }
                         this.updates.available = Some(release);
                         return;
                     }
@@ -121,13 +208,80 @@ impl PassLocker {
         .detach();
     }
 
-    fn start_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn download_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(release) = self.updates.available.clone() else {
+            return;
+        };
+        if self.updates.download.is_some() {
+            return;
+        }
+        let transfer = Arc::<Transfer>::default();
+        let receiving = transfer.clone();
+        let work = cx.spawn_in(window, async move |this, cx| {
+            let long_enough = cx.background_executor().timer(SHOW_DOWNLOAD_AT_LEAST);
+            let result = cx
+                .background_spawn(async move {
+                    let setup = update::download(&release, &receiving)?;
+                    update::verify(&release, &setup)?;
+                    Ok::<_, String>(Arc::<[u8]>::from(setup))
+                })
+                .await;
+            long_enough.await;
+            if result.is_ok() {
+                this.update(cx, |this, cx| {
+                    if let Some(download) = &mut this.updates.download {
+                        download.arrived = true;
+                    }
+                    cx.notify();
+                })
+                .ok();
+                cx.background_executor().timer(SHOW_FULL).await;
+            }
+            this.update_in(cx, |this, window, cx| {
+                this.updates.download = None;
+                cx.notify();
+                match result {
+                    Ok(setup) => {
+                        this.updates.setup = Some(setup);
+                        if this.is_idle(window, cx) {
+                            this.install_update(window, cx);
+                        }
+                    }
+                    Err(error) if this.main().is_some() => {
+                        window.push_notification(Notification::error(error), cx);
+                    }
+                    Err(_) => {}
+                }
+            })
+            .ok();
+        });
+        self.updates.download = Some(Download {
+            transfer,
+            shown: 0.,
+            drawn: Instant::now(),
+            arrived: false,
+            _work: work,
+        });
+        cx.notify();
+    }
+
+    fn is_idle(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let nothing_open = match &self.screen {
+            Screen::Main(main) => main.editor.is_none() && !main.settings.is_open(),
+            _ => false,
+        };
+        nothing_open && platform::is_shown(&*window) && !window.has_active_dialog(cx)
+    }
+
+    fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_editor(window, cx, |this, window, cx| {
-            let Some(release) = this.updates.available.clone() else {
+            let updates = &this.updates;
+            let (Some(release), Some(setup)) = (updates.available.clone(), updates.setup.clone())
+            else {
                 return;
             };
             this.lock(window, cx);
-            let opened = SetupWindow::open(Job::Update(release), cx);
+            let opened = SetupWindow::open(Job::Update(release, setup), cx);
             cx.spawn_in(window, async move |_, cx| {
                 if opened.await.is_ok() {
                     cx.update(|window, _| window.remove_window()).ok();
@@ -137,28 +291,58 @@ impl PassLocker {
         });
     }
 
-    pub fn update_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<Button> {
-        let release = self.updates.available.as_ref()?;
-        let label = format!("Update to {}", release.version);
-        Some(
-            Button::new(id)
-                .primary()
-                .icon(Icon::new(IconName::Download))
-                .label(label)
-                .on_click(cx.listener(|this, _, window, cx| this.start_update(window, cx))),
-        )
+    pub fn move_download(&mut self, window: &Window, cx: &App) {
+        if let Some(download) = &mut self.updates.download {
+            let time = download.drawn.elapsed().as_secs_f32();
+            download.drawn = Instant::now();
+            let missing = download.part() - download.shown;
+            download.shown += if cx.reduce_motion() {
+                missing
+            } else {
+                missing * (1. - (-time / CATCHING_UP).exp())
+            };
+            window.request_animation_frame();
+        }
     }
 
-    pub fn updates_card(&self, main: &Main, cx: &mut Context<Self>) -> Div {
-        let version = update::current_version();
-        let card = card(cx)
-            .child(div().font_semibold().child("Updates"))
-            .child(hint(format!("This is PassLocker {version}."), cx));
+    pub fn update_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let release = self.updates.available.as_ref()?;
+        if let Some(download) = &self.updates.download {
+            return Some(download.bar(id, cx).into_any_element());
+        }
+        let is_ready = self.updates.setup.is_some();
+        let (icon, label) = if is_ready {
+            (IconName::RefreshCw, "Restart to update")
+        } else {
+            (IconName::Download, "Update available")
+        };
+        let button = Button::new(id)
+            .primary()
+            .w(UPDATE_WIDTH)
+            .accessibility_label(label)
+            .tooltip(format!("PassLocker {}", release.version))
+            .child(nav_content(icon, label.into()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if is_ready {
+                    this.install_update(window, cx);
+                } else {
+                    this.download_update(window, cx);
+                }
+            }));
+        Some(button.into_any_element())
+    }
+
+    pub fn updates_section(&self, main: &Main, cx: &mut Context<Self>) -> Div {
+        let version = format!("PassLocker {}", update::current_version());
         if !self.updates.installed {
-            return card.child(hint(
+            let about = setting(
+                IconName::Download,
+                version,
                 "This copy is not installed, so it cannot update itself. Run PassLocker-Setup.exe to install it.",
+                None,
                 cx,
-            ));
+            );
+            return section("Updates", None, rows([about], cx), cx);
         }
         let button = self.update_button("update", cx).unwrap_or_else(|| {
             Button::new("check-updates")
@@ -168,19 +352,28 @@ impl PassLocker {
                 .on_click(
                     cx.listener(|this, _, window, cx| this.check_for_updates(true, window, cx)),
                 )
+                .into_any_element()
         });
-        card.child(hint(
-            "PassLocker only connects to the internet for this, and only to GitHub. GitHub sees your IP address, but nothing from your vault. Nothing is installed without your click.",
+        let about = setting(
+            IconName::Download,
+            version,
+            "Nothing is installed without your click.",
+            Some(button),
             cx,
-        ))
-        .child(
-            Switch::new("check-updates-daily")
-                .label("Check once a day")
-                .checked(main.vault.data.check_updates == Some(true))
-                .on_change(cx.listener(|this, check: &bool, window, cx| {
-                    this.set_check_updates(*check, window, cx)
-                })),
-        )
-        .child(row().child(button))
+        );
+        let daily = Switch::new("check-updates-daily")
+            .accessibility_label("Check once a day")
+            .checked(main.vault.data.check_updates == Some(true))
+            .on_change(cx.listener(|this, check: &bool, window, cx| {
+                this.set_check_updates(*check, window, cx)
+            }));
+        let daily = setting(
+            IconName::CalendarClock,
+            "Check once a day",
+            "PassLocker only goes online for this, and only to GitHub. GitHub sees your IP address, but nothing from your vault.",
+            Some(daily.into_any_element()),
+            cx,
+        );
+        section("Updates", None, rows([about, daily], cx), cx)
     }
 }

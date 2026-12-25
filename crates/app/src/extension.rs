@@ -12,10 +12,11 @@ use std::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Icon, StyledExt, WindowExt,
+        ActiveTheme, Icon, WindowExt,
         button::{Button, ButtonVariant},
         notification::Notification,
         switch::Switch,
+        v_flex,
     },
     prelude::*,
     *,
@@ -27,11 +28,13 @@ use windows::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, PROCESS_CREAT
 
 use crate::{
     app::{Main, PassLocker, in_main_window},
-    browsers, pipe,
+    browsers,
+    panels::{rows, section, setting},
+    pipe,
     platform::{self, Program},
     tray,
     update::Version,
-    widgets::{card, hint, row},
+    widgets::{hint, row},
 };
 
 const EXTENSION: &str = "chrome-extension://kahpjfnhgneofpgjlnpficcgdgefcncd/";
@@ -573,55 +576,61 @@ impl PassLocker {
         lines
     }
 
-    pub fn extension_card(&self, main: &Main, cx: &mut Context<Self>) -> Div {
-        card(cx)
-            .child(div().font_semibold().child("Browser extension"))
-            .child(hint(
-                "Lets the PassLocker extension for Chrome, Edge and Brave fill in your logins and save new ones. It only gets the login you click, only on the website it belongs to, and only while PassLocker is unlocked. PassLocker asks you once each time the browser was restarted.",
+    pub fn extension_section(&self, main: &Main, cx: &mut Context<Self>) -> Div {
+        let switch = Switch::new("browser-extension")
+            .accessibility_label("Allow the browser extension")
+            .checked(main.vault.data.browser_extension)
+            .on_change(cx.listener(|this, on: &bool, window, cx| {
+                this.set_browser_extension(*on, window, cx)
+            }));
+        let allow = setting(
+            IconName::Puzzle,
+            "Allow the browser extension",
+            "Fills in and saves logins in Chrome, Edge and Brave. It only gets the login you click, and only while PassLocker is unlocked.",
+            Some(switch.into_any_element()),
+            cx,
+        );
+        let versions = self.version_lines(cx);
+        let get = Button::new("get-extension")
+            .outline()
+            .icon(IconName::ExternalLink)
+            .label("Get")
+            .accessibility_label("Get the extension")
+            .tooltip("Opens the Chrome Web Store in your browser")
+            .on_click(|_, _, cx| cx.open_url(STORE));
+        let get = setting(
+            IconName::Store,
+            "Chrome Web Store",
+            "Install the extension from here.",
+            Some(get.into_any_element()),
+            cx,
+        );
+        let never_save = &main.vault.data.never_save;
+        let never_save = (!never_save.is_empty()).then(|| {
+            let ask = Button::new("ask-again")
+                .outline()
+                .label("Ask again")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.commit(window, cx, |vault| {
+                        vault.data.never_save.clear();
+                        Ok(())
+                    });
+                }));
+            setting(
+                IconName::BellOff,
+                "Never asks to save on",
+                never_save.join(", "),
+                Some(ask.into_any_element()),
                 cx,
-            ))
-            .child(
-                Switch::new("browser-extension")
-                    .label("Allow the browser extension")
-                    .checked(main.vault.data.browser_extension)
-                    .on_change(cx.listener(|this, on: &bool, window, cx| {
-                        this.set_browser_extension(*on, window, cx)
-                    })),
             )
-            .child(
-                row().child(
-                    Button::new("get-extension")
-                        .outline()
-                        .icon(IconName::ExternalLink)
-                        .label("Get the extension")
-                        .tooltip("Opens the Chrome Web Store in your browser")
-                        .on_click(|_, _, cx| cx.open_url(STORE)),
-                ),
-            )
-            .children(self.version_lines(cx))
-            .when(!main.vault.data.never_save.is_empty(), |card| {
-                let websites = main.vault.data.never_save.join(", ");
-                card.child(
-                    row()
-                        .w_full()
-                        .child(
-                            hint(format!("Never asks to save on: {websites}"), cx)
-                                .flex_1()
-                                .min_w_0(),
-                        )
-                        .child(
-                            Button::new("ask-again")
-                                .outline()
-                                .label("Ask again")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit(window, cx, |vault| {
-                                        vault.data.never_save.clear();
-                                        Ok(())
-                                    });
-                                })),
-                        ),
-                )
-            })
+        });
+        let versions = (!versions.is_empty()).then(|| v_flex().gap_2().children(versions));
+        let items: Vec<Div> = std::iter::once(allow)
+            .chain(versions)
+            .chain([get])
+            .chain(never_save)
+            .collect();
+        section("Browser", None, rows(items, cx), cx)
     }
 }
 

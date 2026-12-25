@@ -1,9 +1,6 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-    },
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -12,7 +9,6 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         h_flex,
-        progress::Progress,
         spinner::Spinner,
         v_flex,
     },
@@ -21,60 +17,78 @@ use gpui_kit::{
 };
 
 use crate::{
-    assets::LOGO,
-    drag, installer,
+    app::small_window_controls,
+    dial::{Dial, Mood},
+    drag, frame, installer, key,
     update::{self, Release},
-    widgets::{heading, hint, row},
+    widgets::{heading, hint},
 };
 
-const SHOW_STEP_AT_LEAST: Duration = Duration::from_millis(700);
+const SHOW_WORK_AT_LEAST: Duration = Duration::from_millis(700);
 const SHOW_RESULT: Duration = Duration::from_millis(1400);
-const REFRESH: Duration = Duration::from_millis(50);
+const CATCHING_UP: f32 = 0.22;
+const CLOSE_ENOUGH: f32 = 0.001;
+const DIAL_TOP: Pixels = px(55.);
+const TWO_LINES: Pixels = px(46.);
+const TEETH: f32 = 24.;
+const DOWNLOADED: f32 = 0.7;
+const INSTALLED: f32 = 0.94;
 
 #[derive(Clone)]
 pub enum Job {
     Install,
-    Update(Release),
+    Update(Release, Arc<[u8]>),
     Uninstall,
 }
 
 enum Stage {
     Ready,
-    Working { step: usize },
+    Working,
     Done,
     Failed(String),
-}
-
-#[derive(Default)]
-struct Transfer {
-    received: AtomicUsize,
-    total: AtomicUsize,
-    cancelled: AtomicBool,
 }
 
 pub struct SetupWindow {
     job: Job,
     stage: Stage,
-    transfer: Arc<Transfer>,
+    dial: Dial,
+    cut: f32,
+    drawn: Instant,
     _work: Task<()>,
+}
+
+impl Job {
+    fn run(&self) -> Result<(), String> {
+        match self {
+            Self::Install => installer::install(),
+            Self::Update(_, setup) => installer::apply(setup),
+            Self::Uninstall => installer::uninstall(),
+        }
+    }
 }
 
 impl SetupWindow {
     pub fn open(job: Job, cx: &mut App) -> Task<Result<()>> {
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(460.), px(480.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, frame::LOCKED, cx)),
             is_resizable: false,
             ..TitleBar::window_options()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("PassLocker");
             drag::install(&*window);
-            let update = matches!(job, Job::Update(_));
+            let update = matches!(job, Job::Update(..));
             cx.new(|cx| {
                 let mut this = Self {
+                    cut: match job {
+                        Job::Uninstall => 1.,
+                        Job::Update(..) => DOWNLOADED,
+                        Job::Install => 0.,
+                    },
                     job,
                     stage: Stage::Ready,
-                    transfer: Arc::default(),
+                    dial: Dial::new(),
+                    drawn: Instant::now(),
                     _work: Task::ready(()),
                 };
                 if update {
@@ -86,32 +100,41 @@ impl SetupWindow {
         cx.spawn(async move |_| opened.await.map(|_| ()))
     }
 
-    fn steps(&self) -> &'static [&'static str] {
-        match self.job {
-            Job::Install => &["Install", "Start PassLocker"],
-            Job::Update(_) => &["Download", "Check", "Install", "Start PassLocker"],
-            Job::Uninstall => &["Remove"],
+    fn enter(&mut self, stage: Stage, cx: &mut Context<Self>) {
+        match &stage {
+            Stage::Ready => {}
+            Stage::Working => {
+                if self.dial.trying().is_none() {
+                    self.dial.spin();
+                }
+            }
+            Stage::Done => self.dial.finish(),
+            Stage::Failed(_) => self.dial.refuse(0),
         }
+        self.stage = stage;
+        cx.notify();
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.job, Job::Update(_)) && installer::other_instance_runs() {
-            self.stage = Stage::Failed("PassLocker is still running. Right-click its icon next to the clock and choose Quit.".into());
-            cx.notify();
+        if !matches!(self.job, Job::Update(..)) && installer::other_instance_runs() {
+            let message = "PassLocker is still running. Right-click its icon next to the clock and choose Quit.";
+            self.enter(Stage::Failed(message.into()), cx);
             return;
         }
-        self.stage = Stage::Working { step: 0 };
-        self.transfer = Arc::default();
-        let (job, transfer) = (self.job.clone(), self.transfer.clone());
+        self.enter(Stage::Working, cx);
+        let job = self.job.clone();
         self._work = cx.spawn_in(window, async move |this, cx| {
-            let result = Self::work(&this, job.clone(), transfer, cx).await;
+            let shown = cx.background_executor().timer(SHOW_WORK_AT_LEAST);
+            let wanted = job.clone();
+            let result = cx.background_spawn(async move { wanted.run() }).await;
+            shown.await;
             let finished = result.is_ok();
             let shown = this.update(cx, |this, cx| {
-                this.stage = match result {
+                let stage = match result {
                     Ok(()) => Stage::Done,
                     Err(message) => Stage::Failed(message),
                 };
-                cx.notify();
+                this.enter(stage, cx);
             });
             if shown.is_err() || !finished || matches!(job, Job::Uninstall) {
                 return;
@@ -120,73 +143,12 @@ impl SetupWindow {
             this.update_in(cx, |this, _, cx| match installer::start_installed() {
                 Ok(_) => cx.quit(),
                 Err(error) => {
-                    this.stage = Stage::Failed(format!("PassLocker could not be started: {error}"));
-                    cx.notify();
+                    let message = format!("PassLocker could not be started: {error}");
+                    this.enter(Stage::Failed(message), cx);
                 }
             })
             .ok();
         });
-        cx.notify();
-    }
-
-    async fn work(
-        this: &WeakEntity<Self>,
-        job: Job,
-        transfer: Arc<Transfer>,
-        cx: &mut AsyncWindowContext,
-    ) -> Result<(), String> {
-        let release = match job {
-            Job::Install => return Self::step(this, 0, installer::install, cx).await,
-            Job::Uninstall => return Self::step(this, 0, installer::uninstall, cx).await,
-            Job::Update(release) => release,
-        };
-        let refresh = cx.spawn({
-            let this = this.clone();
-            async move |cx| {
-                loop {
-                    cx.background_executor().timer(REFRESH).await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        let wanted = release.clone();
-        let download = move || {
-            update::download(&wanted, |received, total| {
-                transfer.received.store(received, Relaxed);
-                transfer.total.store(total.unwrap_or(0), Relaxed);
-                !transfer.cancelled.load(Relaxed)
-            })
-        };
-        let setup: Arc<[u8]> = Self::step(this, 0, download, cx).await?.into();
-        drop(refresh);
-
-        let bytes = setup.clone();
-        let check = move || {
-            release.matches(&bytes).then_some(()).ok_or_else(|| {
-                "The download is damaged or was changed. Nothing was installed.".to_owned()
-            })
-        };
-        Self::step(this, 1, check, cx).await?;
-        Self::step(this, 2, move || installer::apply(&setup), cx).await
-    }
-
-    async fn step<T: Send + 'static>(
-        this: &WeakEntity<Self>,
-        step: usize,
-        work: impl FnOnce() -> Result<T, String> + Send + 'static,
-        cx: &mut AsyncWindowContext,
-    ) -> Result<T, String> {
-        this.update(cx, |this, cx| {
-            this.stage = Stage::Working { step };
-            cx.notify();
-        })
-        .map_err(|error| error.to_string())?;
-        let shown = cx.background_executor().timer(SHOW_STEP_AT_LEAST);
-        let result = cx.background_spawn(async move { work() }).await;
-        shown.await;
-        result
     }
 
     fn back_to_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -201,32 +163,36 @@ impl SetupWindow {
 
     fn texts(&self) -> (String, String) {
         let version = match &self.job {
-            Job::Update(release) => release.version,
+            Job::Update(release, _) => release.version,
             Job::Install | Job::Uninstall => update::current_version(),
         };
         let (title, text) = match (&self.job, &self.stage) {
             (_, Stage::Failed(message)) => ("That did not work".into(), message.clone()),
             (Job::Install, Stage::Ready) => (
                 format!("Install PassLocker {version}"),
-                "For all users of this PC. Windows will ask for permission, because the program folder is protected. An existing vault is kept.".into(),
+                "For all users of this PC, so Windows will ask for permission. An existing vault is kept.".into(),
             ),
-            (Job::Install, Stage::Working { .. }) => (
+            (Job::Install, Stage::Working) => (
                 format!("Installing PassLocker {version}"),
                 "This only takes a moment.".into(),
             ),
-            (Job::Update(_), Stage::Ready | Stage::Working { .. }) => (
+            (Job::Update(..), Stage::Ready | Stage::Working) => (
                 format!("Updating to PassLocker {version}"),
                 "Your vault is locked and stays untouched.".into(),
             ),
-            (Job::Install | Job::Update(_), Stage::Done) => (
+            (Job::Update(..), Stage::Done) => (
                 format!("PassLocker {version} is ready"),
-                "Starting …".into(),
+                "Your vault is locked and stays untouched.".into(),
+            ),
+            (Job::Install, Stage::Done) => (
+                format!("PassLocker {version} is ready"),
+                "You can also find it in the Start menu.".into(),
             ),
             (Job::Uninstall, Stage::Ready) => (
                 "Uninstall PassLocker?".into(),
                 "Your vault and its backups stay on this PC.".into(),
             ),
-            (Job::Uninstall, Stage::Working { .. }) => {
+            (Job::Uninstall, Stage::Working) => {
                 ("Uninstalling PassLocker".into(), "This only takes a moment.".into())
             }
             (Job::Uninstall, Stage::Done) => (
@@ -237,84 +203,105 @@ impl SetupWindow {
         (title, text)
     }
 
-    fn progress(&self) -> Option<Progress> {
-        let bar = Progress::new("progress")
-            .accessibility_label("Progress")
-            .w_full();
+    fn wanted_cut(&self) -> f32 {
         match (&self.job, &self.stage) {
-            (Job::Update(_), Stage::Working { step: 0 }) => {
-                let total = self.transfer.total.load(Relaxed);
-                let received = self.transfer.received.load(Relaxed);
-                Some(if total == 0 {
-                    bar.loading(true)
-                } else {
-                    bar.value(received as f32 / total as f32 * 100.)
-                })
-            }
-            (_, Stage::Working { .. }) => Some(bar.loading(true)),
-            (_, Stage::Done) => Some(bar.value(100.)),
-            _ => None,
+            (Job::Uninstall, Stage::Working | Stage::Done) => 0.,
+            (Job::Uninstall, _) | (_, Stage::Done) => 1.,
+            (_, Stage::Working) => INSTALLED,
+            (Job::Update(..), _) => DOWNLOADED,
+            (Job::Install, _) => 0.,
         }
     }
 
-    fn step_list(&self, cx: &App) -> Option<Div> {
-        let current = match self.stage {
-            Stage::Working { step } => step,
-            Stage::Done => self.steps().len() - usize::from(!matches!(self.job, Job::Uninstall)),
-            _ => return None,
-        };
-        let theme = cx.theme();
-        let rows = self.steps().iter().enumerate().map(|(index, label)| {
-            let (icon, color) = if index < current {
-                (
-                    Icon::new(IconName::CircleCheck)
-                        .text_color(theme.success)
-                        .into_any_element(),
-                    theme.foreground,
-                )
-            } else if index == current {
-                (
-                    Spinner::new().small().color(theme.link).into_any_element(),
-                    theme.foreground,
-                )
-            } else {
-                (
-                    div()
-                        .size_4()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.border)
-                        .into_any_element(),
-                    theme.muted_foreground,
-                )
-            };
-            let detail = (index == 0 && index == current)
-                .then(|| self.transferred())
-                .flatten();
-            row()
-                .w_full()
-                .gap_3()
-                .text_sm()
-                .child(
-                    h_flex()
-                        .size_5()
-                        .items_center()
-                        .justify_center()
-                        .child(icon),
-                )
-                .child(div().flex_1().text_color(color).child(*label))
-                .children(detail.map(|text| hint(text, cx)))
-        });
-        Some(v_flex().w_full().gap_2().children(rows))
+    fn keep_moving(&mut self, window: &Window, cx: &App) {
+        let wanted = self.wanted_cut();
+        let time = self.drawn.elapsed().as_secs_f32();
+        self.drawn = Instant::now();
+        let missing = wanted - self.cut;
+        if cx.reduce_motion() || missing.abs() < CLOSE_ENOUGH {
+            self.cut = wanted;
+        } else {
+            self.cut += missing * (1. - (-time / CATCHING_UP).exp());
+            window.request_animation_frame();
+        }
     }
 
-    fn transferred(&self) -> Option<String> {
-        let megabytes = |bytes: usize| bytes as f32 / 1_000_000.;
-        let total = self.transfer.total.load(Relaxed);
-        (total > 0).then(|| {
-            let received = self.transfer.received.load(Relaxed);
-            format!("{:.1} of {:.1} MB", megabytes(received), megabytes(total))
-        })
+    fn key(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let still = cx.reduce_motion();
+        let is_ready = matches!(self.stage, Stage::Ready);
+        let is_done = matches!(self.stage, Stage::Done);
+        let color = if is_done { theme.success } else { theme.link };
+        let look = key::Look {
+            teeth: self.cut * TEETH,
+            trying: self.dial.trying().filter(|_| !still),
+            outline: if is_ready || is_done {
+                color
+            } else {
+                theme.border
+            },
+            fill: theme.group_box,
+            tooth: color,
+        };
+        let head = if is_ready {
+            Button::new("start")
+                .primary()
+                .large()
+                .rounded(px(23.))
+                .size(px(46.))
+                .icon(IconName::ArrowRight)
+                .accessibility_label("Install")
+                .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
+                .into_any_element()
+        } else if is_done {
+            Icon::new(IconName::Check)
+                .size_6()
+                .text_color(color)
+                .into_any_element()
+        } else {
+            Spinner::new().color(color).into_any_element()
+        };
+        div()
+            .relative()
+            .w(key::WIDTH)
+            .h(key::HEIGHT)
+            .child(key::key(look))
+            .child(
+                h_flex()
+                    .id("key")
+                    .absolute()
+                    .left_0()
+                    .top(key::SHAFT_TOP)
+                    .h(key::SHAFT)
+                    .w(key::WIDTH - key::HEAD)
+                    .px_4()
+                    .text_sm()
+                    .child(self.doing())
+                    .when(is_ready, |shaft| {
+                        shaft
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .size(key::HEAD)
+                    .items_center()
+                    .justify_center()
+                    .child(head),
+            )
+    }
+
+    fn doing(&self) -> &'static str {
+        match (&self.job, &self.stage) {
+            (Job::Install, Stage::Ready) => "Install",
+            (Job::Uninstall, _) => "Removing",
+            (_, Stage::Done) => "Starting PassLocker",
+            _ => "Installing",
+        }
     }
 
     fn buttons(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -338,8 +325,7 @@ impl SetupWindow {
             (Stage::Ready, Job::Uninstall) => buttons
                 .child(start("Uninstall").danger())
                 .child(close("Cancel")),
-            (Stage::Ready, _) => buttons.child(start("Install").primary()),
-            (Stage::Failed(_), Job::Update(_)) => {
+            (Stage::Failed(_), Job::Update(..)) => {
                 buttons.child(start("Try again").primary()).child(
                     Button::new("back")
                         .outline()
@@ -358,25 +344,24 @@ impl SetupWindow {
     }
 }
 
-impl Drop for SetupWindow {
-    fn drop(&mut self) {
-        self.transfer.cancelled.store(true, Relaxed);
-    }
-}
-
-fn logo() -> Div {
-    h_flex()
-        .size_16()
-        .items_center()
-        .justify_center()
-        .rounded_2xl()
-        .bg(rgb(0x1A2238))
-        .child(Icon::empty().path(LOGO).size_8().text_color(rgb(0x7DAEFF)))
-}
-
 impl Render for SetupWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_moving(window, cx);
         let (title, text) = self.texts();
+        let mood = match self.stage {
+            Stage::Failed(_) => Mood::Refused,
+            Stage::Done => Mood::Finished,
+            _ => Mood::Normal,
+        };
+        let shake = if cx.reduce_motion() {
+            px(0.)
+        } else {
+            self.dial.shake()
+        };
+        let below = match self.buttons(cx) {
+            Some(buttons) => buttons.mt_5(),
+            None => self.key(cx).mt_4(),
+        };
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -385,38 +370,38 @@ impl Render for SetupWindow {
             .child(
                 TitleBar::new()
                     .window_controls(false)
-                    .child(div().text_sm().child("PassLocker"))
-                    .child(
-                        Button::new("close-window")
-                            .ghost()
-                            .small()
-                            .mr_2()
-                            .icon(IconName::Close)
-                            .accessibility_label("Close")
-                            .on_click(|_, window, _| window.remove_window()),
-                    ),
+                    .bg(cx.theme().background)
+                    .border_color(cx.theme().background)
+                    .child(div())
+                    .child(small_window_controls(cx)),
             )
             .child(
                 v_flex()
                     .flex_1()
                     .w_full()
-                    .p_8()
-                    .gap_6()
                     .items_center()
-                    .child(logo())
+                    .pt(DIAL_TOP)
                     .child(
                         v_flex()
-                            .w_full()
-                            .gap_2()
+                            .w(key::WIDTH)
                             .items_center()
                             .text_center()
-                            .child(heading(title))
-                            .child(hint(text, cx)),
-                    )
-                    .children(self.progress())
-                    .children(self.step_list(cx))
-                    .child(div().flex_1())
-                    .children(self.buttons(cx)),
+                            .child(
+                                div()
+                                    .relative()
+                                    .left(shake)
+                                    .child(self.dial.element(mood, window, cx)),
+                            )
+                            .child(heading(title).mt_6())
+                            .child(
+                                hint(text, cx)
+                                    .mt_1()
+                                    .when(matches!(self.job, Job::Install), |text| {
+                                        text.min_h(TWO_LINES)
+                                    }),
+                            )
+                            .child(below),
+                    ),
             )
     }
 }

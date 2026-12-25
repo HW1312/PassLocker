@@ -4,12 +4,16 @@ use std::{
 };
 
 use gpui_kit::{
+    assets::IconName,
     component::{ActiveTheme, Icon, h_flex},
     prelude::*,
     *,
 };
 
-use crate::assets::LOGO;
+use crate::{
+    assets::LOGO,
+    motion::{progress, slowing_down},
+};
 
 const SIZE: Pixels = px(176.);
 const KNOB: Pixels = px(104.);
@@ -23,6 +27,16 @@ const TURNING: Duration = Duration::from_millis(320);
 const APPEARING: Duration = Duration::from_millis(900);
 const SHAKING: Duration = Duration::from_millis(420);
 const SHAKE: f32 = 9.;
+const FILLING: Duration = Duration::from_millis(500);
+const FINISHING: Duration = Duration::from_millis(900);
+const LAST_TURN: f32 = 90.;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mood {
+    Normal,
+    Refused,
+    Finished,
+}
 
 pub struct Dial {
     from: f32,
@@ -33,14 +47,8 @@ pub struct Dial {
     turning_back: bool,
     appeared: Instant,
     refused: Option<Instant>,
-}
-
-fn progress(since: Instant, takes: Duration) -> f32 {
-    (since.elapsed().as_secs_f32() / takes.as_secs_f32()).min(1.)
-}
-
-fn slowing_down(progress: f32) -> f32 {
-    1. - (1. - progress).powi(3)
+    filled: bool,
+    filling: Option<Instant>,
 }
 
 impl Dial {
@@ -55,6 +63,8 @@ impl Dial {
             turning_back: false,
             appeared: now,
             refused: None,
+            filled: false,
+            filling: None,
         }
     }
 
@@ -85,6 +95,27 @@ impl Dial {
         self.from = self.angle();
         self.since = Instant::now();
         self.spinning = true;
+        self.fill(false);
+    }
+
+    pub fn finish(&mut self) {
+        let turns = ((self.angle() + LAST_TURN) / 360.).ceil();
+        self.move_to(turns * 360., FINISHING);
+        self.fill(true);
+    }
+
+    fn fill(&mut self, filled: bool) {
+        if self.filled != filled {
+            self.filled = filled;
+            self.filling = Some(Instant::now());
+        }
+    }
+
+    fn filled(&self) -> f32 {
+        let changed = self
+            .filling
+            .map_or(1., |since| slowing_down(progress(since, FILLING)));
+        if self.filled { changed } else { 1. - changed }
     }
 
     pub fn refuse(&mut self, characters: usize) {
@@ -95,6 +126,7 @@ impl Dial {
         self.to -= ahead;
         self.turning_back = true;
         self.refused = Some(Instant::now());
+        self.fill(false);
     }
 
     pub fn shown_length(&self, characters: usize) -> f32 {
@@ -121,20 +153,36 @@ impl Dial {
             || self.since.elapsed() < self.takes
             || self.appeared.elapsed() < APPEARING
             || self.refused.is_some_and(|since| since.elapsed() < SHAKING)
+            || self.filling.is_some_and(|since| since.elapsed() < FILLING)
     }
 
-    pub fn element(&self, refused: bool, window: &Window, cx: &App) -> Div {
+    pub fn element(&self, mood: Mood, window: &Window, cx: &App) -> Div {
         let theme = cx.theme();
-        let color = if refused { theme.danger } else { theme.link };
+        let color = match mood {
+            Mood::Normal => theme.link,
+            Mood::Refused => theme.danger,
+            Mood::Finished => theme.success,
+        };
+        let icon = match mood {
+            Mood::Finished => Icon::new(IconName::Check),
+            _ => Icon::empty().path(LOGO),
+        };
         let faint = theme.muted_foreground;
         let (angle, shown) = if cx.reduce_motion() {
-            (0., 1.)
+            (if self.filled { self.to } else { 0. }, 1.)
         } else {
             if self.is_moving() {
                 window.request_animation_frame();
             }
             let shown = slowing_down(progress(self.appeared, APPEARING));
             (self.angle(), shown)
+        };
+        let look = Look {
+            angle,
+            shown,
+            filled: self.filled(),
+            color,
+            faint,
         };
         div()
             .relative()
@@ -143,9 +191,7 @@ impl Dial {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        paint_ticks(bounds, angle, shown, color, faint, window)
-                    },
+                    move |bounds, _, window, _| paint_ticks(bounds, look, window),
                 )
                 .absolute()
                 .size_full(),
@@ -165,20 +211,28 @@ impl Dial {
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.group_box)
-                            .child(Icon::empty().path(LOGO).size_10().text_color(color)),
+                            .child(icon.size_10().text_color(color)),
                     ),
             )
     }
 }
 
-fn paint_ticks(
-    bounds: Bounds<Pixels>,
+struct Look {
     angle: f32,
     shown: f32,
+    filled: f32,
     color: Hsla,
     faint: Hsla,
-    window: &mut Window,
-) {
+}
+
+fn paint_ticks(bounds: Bounds<Pixels>, look: Look, window: &mut Window) {
+    let Look {
+        angle,
+        shown,
+        filled,
+        color,
+        faint,
+    } = look;
     let center = bounds.center();
     let radius = bounds.size.width / 2.;
     let mut line = |degrees: f32, from: Pixels, to: Pixels, width: f32, color: Hsla| {
@@ -193,7 +247,8 @@ fn paint_ticks(
     };
     let outside = radius - px(12.);
     for tick in 0..TICKS {
-        let degrees = angle - tick as f32 * 360. / TICKS as f32;
+        let behind = tick as f32 * 360. / TICKS as f32;
+        let degrees = angle - behind;
         let is_number = tick % TICKS_PER_NUMBER == 0;
         let length = if is_number { px(13.) } else { px(8.) };
         line(
@@ -203,15 +258,17 @@ fn paint_ticks(
             1.5,
             faint.opacity(if is_number { 0.55 } else { 0.25 }),
         );
-        if tick < TRAIL {
-            let left = 1. - tick as f32 / TRAIL as f32;
-            let width = if tick == 0 { 3. } else { 1.5 };
+        let trail = (1. - tick as f32 / TRAIL as f32).max(0.).powf(1.5);
+        let full = if behind <= angle { 1. } else { 0. };
+        let strength = trail + (full - trail) * filled;
+        if strength > 0. {
+            let width = if tick == 0 { 3. } else { 1.5 + 0.5 * filled };
             line(
                 degrees,
                 outside - length,
                 outside,
                 width,
-                color.opacity(left.powf(1.5)),
+                color.opacity(strength),
             );
         }
     }
@@ -238,5 +295,16 @@ mod tests {
         dial.since -= TURNING * 2;
         assert_eq!(dial.angle(), 60.);
         assert!(!dial.spinning);
+    }
+
+    #[test]
+    fn comes_to_rest_at_the_top_when_finished() {
+        let mut dial = Dial::new();
+        dial.spin();
+        dial.since -= Duration::from_secs(3);
+        dial.finish();
+        dial.since -= Duration::from_secs(1);
+        assert_eq!(dial.angle() % 360., 0.);
+        assert!(dial.angle() >= 720.);
     }
 }

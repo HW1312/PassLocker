@@ -20,7 +20,7 @@ use vault_core::{Error, KdfParams, RecoveryKey, Secret, Vault, VaultStore, store
 use crate::{
     app::{PassLocker, Screen, submit_button},
     assets::LOGO,
-    dial::Dial,
+    dial::{Dial, Mood},
     key::{self, key},
     widgets::{card, error_line, heading, hint, labeled, password_input, read_secret, row},
 };
@@ -490,7 +490,15 @@ impl PassLocker {
         v_flex()
             .w(key::WIDTH)
             .items_center()
-            .child(unlock.dial.element(unlock.error.is_some(), window, cx))
+            .child(unlock.dial.element(
+                if unlock.error.is_some() {
+                    Mood::Refused
+                } else {
+                    Mood::Normal
+                },
+                window,
+                cx,
+            ))
             .child(heading("PassLocker").mt_6())
             .child(status.mt_1().text_sm().text_center())
             .children(

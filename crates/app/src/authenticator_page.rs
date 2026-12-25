@@ -16,7 +16,7 @@ use vault_core::{Entry, unix_now};
 use crate::{
     app::{Main, PassLocker, Section},
     drag,
-    entries::{CARD_GAP, PAGE_PADDING, centered, columns, marked_title, page},
+    entries::{CARD_GAP, PAGE_PADDING, PAGE_TOP, centered, columns, marked_title, page},
     widgets::{action_tile, heading, hint, row, welcome},
 };
 
@@ -51,7 +51,9 @@ impl PassLocker {
                 v_flex()
                     .w_full()
                     .gap_4()
-                    .p(PAGE_PADDING)
+                    .px(PAGE_PADDING)
+                    .pt(PAGE_TOP)
+                    .pb(PAGE_PADDING)
                     .child(
                         row()
                             .w_full()

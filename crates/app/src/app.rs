@@ -21,6 +21,7 @@ use gpui_kit::{
 use vault_core::{EntryId, Source, StoreState, Vault, VaultStore, import::site};
 
 use crate::{
+    assets::LOGO,
     browsers::{self, Browser, ExportWatch},
     drag,
     entries::Editor,
@@ -32,6 +33,7 @@ use crate::{
     import_page::ImportState,
     platform::{self, ClipboardTicket},
     quick::{QuickSearch, Shortcut},
+    removal::Removal,
     settings_page::SettingsState,
     tray::{Tray, TrayEvent},
     updates::Updates,
@@ -82,6 +84,7 @@ pub struct Main {
     pub generator: GeneratorState,
     pub import: ImportState,
     pub settings: SettingsState,
+    pub removal: Option<Removal>,
     pub icons: Icons,
     icon_hosts: HashSet<String>,
     _search: [Subscription; 2],
@@ -298,6 +301,7 @@ impl PassLocker {
             selected: None,
             revealed: None,
             shows_old_passwords: false,
+            removal: None,
             editor: None,
             generator: GeneratorState::new(window, cx),
             import: ImportState::default(),
@@ -367,8 +371,16 @@ impl PassLocker {
         Ok(())
     }
 
-    pub fn copy(&mut self, what: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match self.copy_quietly(text) {
+    pub fn copy(
+        &mut self,
+        what: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let copied = self.copy_quietly(text);
+        let worked = copied.is_ok();
+        match copied {
             Ok(()) => window.push_notification(
                 Notification::success(format!("{what} copied. It will be cleared in 30 seconds.")),
                 cx,
@@ -378,6 +390,7 @@ impl PassLocker {
                 cx,
             ),
         }
+        worked
     }
 
     pub fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,6 +568,7 @@ impl PassLocker {
         cx: &mut Context<Self>,
     ) {
         self.leave_editor(window, cx, move |this, window, cx| {
+            this.close_settings_dialog(window, cx);
             if let Some(main) = this.main() {
                 main.section = section;
                 main.source = source.clone();
@@ -569,9 +583,7 @@ impl PassLocker {
     }
 
     fn navigation(&self, main: &Main, cx: &mut Context<Self>) -> impl IntoElement {
-        let update = self
-            .update_button("nav-update", cx)
-            .map(|button| button.w_full().mb_1());
+        let update = self.update_button("nav-update", cx);
         let trashed = main.vault.data.trashed().count();
         let item = |id: &'static str, icon: IconName, label: String, section: Section| {
             Button::new(id)
@@ -691,8 +703,23 @@ impl PassLocker {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .child(
+                        Icon::empty()
+                            .path(LOGO)
+                            .size_5()
+                            .text_color(cx.theme().link),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("PassLocker")),
+            )
             .child(pages)
-            .children(update)
+            .children(update.map(|button| div().flex_none().mb_1().child(button)))
             .child(item(
                 "nav-settings",
                 IconName::Settings,
@@ -713,6 +740,7 @@ impl PassLocker {
 
 impl Render for PassLocker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.move_download(window, cx);
         let content = match &self.screen {
             Screen::Main(main) => {
                 let page = match main.section {
@@ -722,35 +750,38 @@ impl Render for PassLocker {
                     Section::Passwords | Section::Secrets | Section::Trash => {
                         self.entries_page(main, window, cx).into_any_element()
                     }
-                    Section::Generator => self.generator_page(main, cx).into_any_element(),
-                    Section::Import => self.import_page(main, cx).into_any_element(),
-                    Section::Settings => self.settings_page(main, cx).into_any_element(),
+                    Section::Generator => self.generator_page(main, window, cx).into_any_element(),
+                    Section::Import => self.import_page(main, window, cx).into_any_element(),
+                    Section::Settings => self.settings_page(main, window, cx).into_any_element(),
                 };
                 h_flex()
                     .relative()
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
                     .items_start()
                     .child(self.navigation(main, cx))
-                    .child(div().flex_1().min_w_0().h_full().child(page))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .pt(TITLE_BAR_HEIGHT)
+                            .child(page),
+                    )
                     .children(self.modal(main, window, cx))
                     .into_any_element()
             }
-            _ => self.gate(window, cx).into_any_element(),
+            _ => v_flex()
+                .size_full()
+                .pt(TITLE_BAR_HEIGHT)
+                .child(self.gate(window, cx))
+                .into_any_element(),
         };
         let small = frame::is_small();
-        let plain = matches!(self.screen, Screen::Unlock(_));
         let title_bar = TitleBar::new()
             .window_controls(!small)
-            .when(plain, |bar| {
-                bar.bg(cx.theme().background)
-                    .border_color(cx.theme().background)
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .when(!plain, |title| title.child("PassLocker")),
-            )
+            .bg(cx.theme().transparent)
+            .border_color(cx.theme().transparent)
+            .child(div())
             .when(small, |bar| bar.child(small_window_controls(cx)));
         v_flex()
             .id("passlocker")
@@ -782,9 +813,10 @@ impl Render for PassLocker {
                         .update(cx, |search, cx| search.focus(window, cx));
                 }
             }))
+            .relative()
             .child(drag::drag_anywhere())
-            .child(title_bar)
             .child(content)
+            .child(div().absolute().top_0().left_0().w_full().child(title_bar))
     }
 }
 
@@ -806,7 +838,7 @@ fn until_next_second() -> Duration {
     Duration::from_secs(1) - into_second + JUST_AFTER
 }
 
-fn small_window_controls(cx: &App) -> Div {
+pub fn small_window_controls(cx: &App) -> Div {
     let control = |id, label, icon, area, hovered: Hsla, text: Hsla| {
         h_flex()
             .id(id)
@@ -841,7 +873,7 @@ fn small_window_controls(cx: &App) -> Div {
         ))
 }
 
-fn nav_content(icon: IconName, label: String) -> Div {
+pub fn nav_content(icon: IconName, label: String) -> Div {
     h_flex()
         .w_full()
         .gap_2()

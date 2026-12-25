@@ -18,9 +18,10 @@ use crate::{
     app::{Main, PassLocker, Screen},
     assets::LOGO,
     entries::{Picture, in_sentence},
+    panels::{segments, setting},
     platform,
     typing::{self, Foreground},
-    widgets::{card, choice, error_line, hint, row, text_input},
+    widgets::{error_line, hint, row, text_input},
 };
 
 actions!(
@@ -144,25 +145,31 @@ impl PassLocker {
         })
     }
 
-    pub fn quick_search_card(&self, cx: &mut Context<Self>) -> Div {
+    pub fn quick_search_setting(&self, cx: &mut Context<Self>) -> Div {
         let choices = Shortcut::ALL.map(Some).into_iter().chain([None]);
         let taken = (self.shortcut_taken).then(|| {
             "Another program already uses this shortcut. Choose a different one.".to_owned()
         });
-        card(cx)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Quick search"))
-            .child(hint("Press this shortcut anywhere in Windows, type a few letters and press Enter to copy the password. If PassLocker is locked, it asks for the master password first.", cx))
-            .child(row().flex_wrap().children(choices.enumerate().map(|(index, option)| {
-                choice(
-                    Button::new(("quick-shortcut", index))
-                        .label(option.map_or("Off", Shortcut::label)),
-                    option == self.shortcut,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_shortcut(option, window, cx)
-                }))
-            })))
+        let choices = choices.enumerate().map(|(index, option)| {
+            let button = Button::new(("quick-shortcut", index))
+                .label(option.map_or("Off", Shortcut::label))
+                .px_1()
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.set_shortcut(option, window, cx)),
+                );
+            (button, option == self.shortcut)
+        });
+        let choices: Vec<_> = choices.collect();
+        v_flex()
+            .gap_3()
+            .child(setting(
+                IconName::Search,
+                "Quick search",
+                "Press it anywhere in Windows, type a few letters and press Enter to copy the password.",
+                None,
+                cx,
+            ))
+            .child(segments(choices, cx))
             .children(error_line(&taken, cx))
     }
 

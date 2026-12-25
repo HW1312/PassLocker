@@ -65,9 +65,9 @@ use windows::{
             },
             WindowsAndMessaging::{
                 DestroyIcon, EnumWindows, FindWindowW, GetCursorPos, GetIconInfo,
-                GetWindowThreadProcessId, HICON, ICONINFO, SW_HIDE, SW_SHOWNORMAL,
-                SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
-                WDA_NONE,
+                GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, IsWindowVisible, SW_HIDE,
+                SW_SHOWNORMAL, SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
+                WDA_MONITOR, WDA_NONE,
             },
         },
     },
@@ -99,6 +99,13 @@ pub fn handle(window: &impl HasWindowHandle) -> Option<HWND> {
         RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
         _ => None,
     }
+}
+
+pub fn is_shown(window: &impl HasWindowHandle) -> bool {
+    // SAFETY: The handle belongs to the window, which is still open.
+    handle(window).is_some_and(|window| unsafe {
+        IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
+    })
 }
 
 pub fn hide(window: &impl HasWindowHandle) {

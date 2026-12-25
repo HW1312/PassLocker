@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use gpui_kit::{
+    assets::IconName,
     component::{WindowExt, notification::Notification, switch::Switch},
     prelude::*,
     *,
@@ -10,11 +11,7 @@ use windows::{
     core::{PCWSTR, Result, w},
 };
 
-use crate::{
-    app::PassLocker,
-    installer, platform,
-    widgets::{card, hint},
-};
+use crate::{app::PassLocker, installer, panels::setting, platform};
 
 pub const BACKGROUND: &str = "--background";
 const NAME: PCWSTR = w!("PassLocker");
@@ -59,26 +56,28 @@ pub fn turn_off() -> Result<()> {
 }
 
 impl PassLocker {
-    pub fn startup_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub fn startup_setting(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let switch = Switch::new("start-with-windows")
+            .accessibility_label("Start with Windows")
+            .checked(is_on())
+            .on_change(cx.listener(|_, on: &bool, window, cx| {
+                let changed = if *on { turn_on() } else { turn_off() };
+                if let Err(error) = changed {
+                    window.push_notification(
+                        Notification::error(error.message()).title("Not saved"),
+                        cx,
+                    );
+                }
+                cx.notify();
+            }));
         self.updates.installed.then(|| {
-            card(cx)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Start with Windows"))
-                .child(hint("PassLocker then starts locked, next to the clock and without a window. That way the browser extension and the quick search are always ready.", cx))
-                .child(
-                    Switch::new("start-with-windows")
-                        .label("Start with Windows")
-                        .checked(is_on())
-                        .on_change(cx.listener(|_, on: &bool, window, cx| {
-                            let changed = if *on { turn_on() } else { turn_off() };
-                            if let Err(error) = changed {
-                                window.push_notification(
-                                    Notification::error(error.message()).title("Not saved"),
-                                    cx,
-                                );
-                            }
-                            cx.notify();
-                        })),
-                )
+            setting(
+                IconName::Power,
+                "Start with Windows",
+                "Starts locked and without a window, so the browser extension and quick search are always ready.",
+                Some(switch.into_any_element()),
+                cx,
+            )
         })
     }
 }

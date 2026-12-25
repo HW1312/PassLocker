@@ -1,4 +1,8 @@
-use std::{fmt, str::FromStr};
+use std::{
+    fmt,
+    str::FromStr,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+};
 
 use sha2::{Digest, Sha256};
 
@@ -109,12 +113,44 @@ pub fn check() -> Result<Option<Release>, String> {
     Ok((release.version > current_version()).then_some(release))
 }
 
-pub fn download(
-    release: &Release,
-    progress: impl FnMut(usize, Option<usize>) -> bool,
-) -> Result<Vec<u8>, String> {
+#[derive(Default)]
+pub struct Transfer {
+    received: AtomicUsize,
+    total: AtomicUsize,
+    cancelled: AtomicBool,
+}
+
+impl Transfer {
+    pub fn part(&self) -> Option<f32> {
+        let total = self.total.load(Relaxed);
+        (total > 0).then(|| (self.received.load(Relaxed) as f32 / total as f32).min(1.))
+    }
+
+    pub fn megabytes(&self) -> usize {
+        self.received.load(Relaxed) / 1_000_000
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+    }
+}
+
+pub fn download(release: &Release, transfer: &Transfer) -> Result<Vec<u8>, String> {
     let address = format!("{}/download/v{}/{SETUP}", releases(), release.version);
-    http::get(&address, MAX_SETUP, progress).map_err(describe)
+    http::get(&address, MAX_SETUP, |received, total| {
+        transfer.received.store(received, Relaxed);
+        transfer.total.store(total.unwrap_or(0), Relaxed);
+        !transfer.cancelled.load(Relaxed)
+    })
+    .map_err(describe)
+}
+
+pub fn verify(release: &Release, setup: &[u8]) -> Result<(), String> {
+    let message = "The download is damaged or was changed. Nothing was installed.";
+    release
+        .matches(setup)
+        .then_some(())
+        .ok_or_else(|| message.to_owned())
 }
 
 #[cfg(test)]
