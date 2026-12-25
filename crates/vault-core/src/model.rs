@@ -98,6 +98,14 @@ pub struct Field {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OldPassword {
+    pub password: Secret,
+    pub replaced_at: u64,
+}
+
+pub const OLD_PASSWORDS_KEPT: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: EntryId,
     #[serde(default, skip_serializing_if = "EntryKind::is_login")]
@@ -109,6 +117,8 @@ pub struct Entry {
     pub username: String,
     #[serde(default)]
     pub password: Secret,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_passwords: Vec<OldPassword>,
     #[serde(default)]
     pub notes: Secret,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,6 +146,7 @@ impl Entry {
             url: String::new(),
             username: String::new(),
             password: Secret::default(),
+            old_passwords: Vec::new(),
             notes: Secret::default(),
             otp: None,
             fields: Vec::new(),
@@ -160,6 +171,23 @@ impl Entry {
         self.sources
             .iter()
             .any(|other| other.is_same_profile(source))
+    }
+
+    fn keep_old_password(&mut self, before: &mut Self, now: u64) {
+        self.old_passwords = std::mem::take(&mut before.old_passwords);
+        if self.password == before.password {
+            return;
+        }
+        self.old_passwords
+            .retain(|old| old.password != self.password);
+        if !before.password.is_empty() {
+            let old = OldPassword {
+                password: before.password.clone(),
+                replaced_at: now,
+            };
+            self.old_passwords.insert(0, old);
+            self.old_passwords.truncate(OLD_PASSWORDS_KEPT);
+        }
     }
 
     fn matches(&self, needle_lowercase: &str) -> bool {
@@ -312,7 +340,10 @@ impl VaultData {
             .iter_mut()
             .find(|existing| existing.id == entry.id)
         {
-            Some(existing) => *existing = entry,
+            Some(existing) => {
+                entry.keep_old_password(existing, now);
+                *existing = entry;
+            }
             None => self.entries.push(entry),
         }
     }
@@ -378,6 +409,42 @@ mod tests {
         assert_eq!(data.search("oauth", false).len(), 1);
         assert!(data.search("hush", false).is_empty());
         assert!(data.search("line one", false).is_empty());
+    }
+
+    #[test]
+    fn replaced_passwords_are_kept_newest_first() {
+        let mut data = VaultData::default();
+        let mut entry = Entry::new("Shop", 1).unwrap();
+        let id = entry.id;
+        let old = |data: &VaultData| -> Vec<(String, u64)> {
+            data.get(id)
+                .unwrap()
+                .old_passwords
+                .iter()
+                .map(|old| (old.password.expose().to_owned(), old.replaced_at))
+                .collect()
+        };
+        data.upsert(entry.clone(), 1);
+        for (password, now) in [("one", 2), ("two", 3), ("two", 4), ("three", 5)] {
+            entry.password = password.into();
+            data.upsert(entry.clone(), now);
+        }
+        assert_eq!(old(&data), [("two".into(), 5), ("one".into(), 3)]);
+        assert!(data.search("two", false).is_empty());
+
+        let json = serde_json::to_string(&data).unwrap();
+        assert_eq!(serde_json::from_str::<VaultData>(&json).unwrap(), data);
+
+        entry.password = "one".into();
+        data.upsert(entry.clone(), 6);
+        assert_eq!(old(&data), [("three".into(), 6), ("two".into(), 5)]);
+
+        for now in 10..30 {
+            entry.password = format!("password {now}").as_str().into();
+            data.upsert(entry.clone(), now);
+        }
+        assert_eq!(old(&data).len(), OLD_PASSWORDS_KEPT);
+        assert_eq!(old(&data)[0], ("password 28".into(), 29));
     }
 
     #[test]

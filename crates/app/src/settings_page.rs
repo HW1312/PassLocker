@@ -187,6 +187,8 @@ impl PassLocker {
                             }),
                         )),
                 )
+                .child(self.quick_search_card(cx))
+                .children(self.startup_card(cx))
                 .child(
                     card(cx)
                         .child(title("Screenshots"))

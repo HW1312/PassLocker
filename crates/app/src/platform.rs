@@ -4,7 +4,7 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -13,9 +13,11 @@ use windows::{
         Foundation::{
             CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
             ERROR_SUCCESS, FILETIME, GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LPARAM, LocalFree,
+            POINT,
         },
         Graphics::Gdi::{
-            BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+            BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+            MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC,
         },
         Security::{
             Authorization::{
@@ -40,8 +42,9 @@ use windows::{
             LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
             Registry::{
-                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
-                RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
+                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ,
+                REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW,
+                RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
             },
             RemoteDesktop::{
                 WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
@@ -61,9 +64,10 @@ use windows::{
                 SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
             },
             WindowsAndMessaging::{
-                DestroyIcon, EnumWindows, GetIconInfo, GetWindowThreadProcessId, HICON, ICONINFO,
-                SW_HIDE, SW_SHOWNORMAL, SetWindowDisplayAffinity, ShowWindow,
-                WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
+                DestroyIcon, EnumWindows, FindWindowW, GetCursorPos, GetForegroundWindow,
+                GetIconInfo, GetWindowThreadProcessId, HICON, ICONINFO, SW_HIDE, SW_SHOWNORMAL,
+                SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
+                WDA_MONITOR, WDA_NONE,
             },
         },
     },
@@ -101,6 +105,44 @@ pub fn hide(window: &impl HasWindowHandle) {
     if let Some(window) = handle(window) {
         // SAFETY: The handle belongs to the window, which is still open.
         let _ = unsafe { ShowWindow(window, SW_HIDE) };
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Foreground(HWND);
+
+impl Foreground {
+    pub fn current() -> Option<Self> {
+        let mut process = 0;
+        // SAFETY: `process` is a valid target, and Windows checks the handle.
+        let window = unsafe {
+            let window = GetForegroundWindow();
+            GetWindowThreadProcessId(window, Some(&mut process));
+            window
+        };
+        (!window.is_invalid() && process != std::process::id()).then_some(Self(window))
+    }
+
+    pub fn activate(self) {
+        // SAFETY: Windows checks the handle.
+        let _ = unsafe { SetForegroundWindow(self.0) };
+    }
+}
+
+pub fn display_with_mouse() -> u64 {
+    let mut mouse = POINT::default();
+    // SAFETY: `mouse` is a valid target.
+    unsafe {
+        let _ = GetCursorPos(&mut mouse);
+        MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY).0 as u64
+    }
+}
+
+pub fn wait_for_taskbar(limit: Duration) {
+    let until = Instant::now() + limit;
+    // SAFETY: Only looks for a window by the name of its class.
+    while unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_err() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -241,28 +283,35 @@ pub fn app_path(program: &str) -> Option<PathBuf> {
     [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
         .into_iter()
         .find_map(|root| {
-            let mut buffer = [0u16; 1024];
-            let mut bytes = size_of_val(&buffer) as u32;
-            // SAFETY: `bytes` states the real buffer size.
-            let status = unsafe {
-                RegGetValueW(
-                    root,
-                    PCWSTR(key.as_ptr()),
-                    PCWSTR::null(),
-                    RRF_RT_REG_SZ,
-                    None,
-                    Some(buffer.as_mut_ptr().cast()),
-                    Some(&mut bytes),
-                )
-            };
-            if status != ERROR_SUCCESS {
-                return None;
-            }
-            let length = buffer.iter().position(|unit| *unit == 0)?;
-            let path = OsString::from_wide(&buffer[..length]);
-            let path = path.to_string_lossy();
+            let path = registry_text((root, PCWSTR(key.as_ptr())), PCWSTR::null())?;
             Some(PathBuf::from(path.trim_matches('"')))
         })
+}
+
+fn read_registry(
+    (root, key): (HKEY, PCWSTR),
+    name: PCWSTR,
+    kind: REG_ROUTINE_FLAGS,
+) -> Option<([u16; 1024], usize)> {
+    let mut buffer = [0u16; 1024];
+    let mut bytes = size_of_val(&buffer) as u32;
+    let target = Some(buffer.as_mut_ptr().cast());
+    // SAFETY: `bytes` states the real buffer size.
+    let status = unsafe { RegGetValueW(root, key, name, kind, None, target, Some(&mut bytes)) };
+    (status == ERROR_SUCCESS).then_some((buffer, bytes as usize))
+}
+
+pub fn registry_text(key: (HKEY, PCWSTR), name: PCWSTR) -> Option<String> {
+    let (buffer, _) = read_registry(key, name, RRF_RT_REG_SZ)?;
+    let length = buffer.iter().position(|unit| *unit == 0)?;
+    let text = OsString::from_wide(&buffer[..length]);
+    Some(text.to_string_lossy().into_owned())
+}
+
+pub fn registry_bytes(key: (HKEY, PCWSTR), name: PCWSTR) -> Option<Vec<u8>> {
+    let (buffer, length) = read_registry(key, name, RRF_RT_REG_BINARY)?;
+    let bytes = buffer.into_iter().flat_map(u16::to_le_bytes);
+    Some(bytes.take(length).collect())
 }
 
 fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -493,9 +542,17 @@ fn set_registry(
     }
 }
 
-fn set_registry_text(key: (HKEY, PCWSTR), name: PCWSTR, text: &str) -> Result<()> {
+pub fn set_registry_text(key: (HKEY, PCWSTR), name: PCWSTR, text: &str) -> Result<()> {
     let bytes: Vec<u8> = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();
     set_registry(key, name, REG_SZ, &bytes)
+}
+
+pub fn delete_registry_value((root, key): (HKEY, PCWSTR), name: PCWSTR) -> Result<()> {
+    // SAFETY: Only called for values that belong to PassLocker.
+    match unsafe { RegDeleteKeyValueW(root, key, name) } {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
+        status => status.ok(),
+    }
 }
 
 fn delete_registry((root, key): (HKEY, PCWSTR)) -> Result<()> {

@@ -1,10 +1,17 @@
-use std::{cell::RefCell, path::Path};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+};
 
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Input::KeyboardAndMouse::{
+                HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+                UnregisterHotKey, VIRTUAL_KEY, VK_F24, VK_SPACE,
+            },
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
                 NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
@@ -17,30 +24,38 @@ use windows::{
                 LoadImageW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
                 RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
                 SetMenuDefaultItem, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-                WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WNDCLASSW, WS_POPUP,
+                WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WNDCLASSW, WS_POPUP,
             },
         },
     },
     core::{PCWSTR, Result, w},
 };
 
-use crate::platform::wide;
+use crate::{platform::wide, quick::Shortcut};
 
 const CLASS: PCWSTR = w!("PassLockerTray");
 const ICON_EVENT: u32 = WM_APP + 1;
 const OPEN_WINDOW: u32 = WM_APP + 2;
 const KEYBOARD_SELECT: u32 = NIN_SELECT | 1;
+const SHORTCUT_ID: i32 = 1;
+const SHORTCUT_KEY: VIRTUAL_KEY = if cfg!(feature = "ui-driver") {
+    VK_F24
+} else {
+    VK_SPACE
+};
 const EMBEDDED_ICON: PCWSTR = PCWSTR(1 as _);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
+    Search,
     Lock,
     Quit,
 }
 
-const MENU: [(TrayEvent, PCWSTR); 3] = [
+const MENU: [(TrayEvent, PCWSTR); 4] = [
     (TrayEvent::Open, w!("Open PassLocker")),
+    (TrayEvent::Search, w!("Quick search")),
     (TrayEvent::Lock, w!("Lock")),
     (TrayEvent::Quit, w!("Quit")),
 ];
@@ -49,6 +64,7 @@ type Listener = Box<dyn Fn(TrayEvent)>;
 
 thread_local! {
     static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
+    static ICON_SHOWN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct Tray(HWND);
@@ -80,9 +96,25 @@ impl Tray {
                 None,
             )?)
         };
-        add_icon(tray.0)?;
         LISTENER.set(Some(Box::new(listener)));
+        ICON_SHOWN.set(add_icon(tray.0).is_ok());
         Ok(tray)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        ICON_SHOWN.get()
+    }
+
+    pub fn listen_for(&self, shortcut: Option<Shortcut>) -> Result<()> {
+        // SAFETY: The window belongs to this thread.
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.0), SHORTCUT_ID);
+            let Some(shortcut) = shortcut else {
+                return Ok(());
+            };
+            let keys = modifiers(shortcut) | MOD_NOREPEAT;
+            RegisterHotKey(Some(self.0), SHORTCUT_ID, keys, SHORTCUT_KEY.0.into())
+        }
     }
 }
 
@@ -97,13 +129,30 @@ impl Drop for Tray {
     }
 }
 
-pub fn open_running(directory: &Path) -> bool {
+fn modifiers(shortcut: Shortcut) -> HOT_KEY_MODIFIERS {
+    match shortcut {
+        Shortcut::CtrlShift => MOD_CONTROL | MOD_SHIFT,
+        Shortcut::CtrlAlt => MOD_CONTROL | MOD_ALT,
+        Shortcut::AltShift => MOD_ALT | MOD_SHIFT,
+    }
+}
+
+fn running(directory: &Path) -> Option<HWND> {
     let name = window_name(directory);
-    // SAFETY: `name` outlives the calls, and `process` is a valid target.
+    // SAFETY: `name` outlives the call.
+    unsafe { FindWindowW(CLASS, PCWSTR(name.as_ptr())).ok() }
+}
+
+pub fn is_running(directory: &Path) -> bool {
+    running(directory).is_some()
+}
+
+pub fn open_running(directory: &Path) -> bool {
+    let Some(window) = running(directory) else {
+        return false;
+    };
+    // SAFETY: `process` is a valid target, and Windows checks the handle.
     unsafe {
-        let Ok(window) = FindWindowW(CLASS, PCWSTR(name.as_ptr())) else {
-            return false;
-        };
         let mut process = 0;
         GetWindowThreadProcessId(window, Some(&mut process));
         let _ = AllowSetForegroundWindow(process);
@@ -190,6 +239,7 @@ extern "system" fn on_message(
 ) -> LRESULT {
     match message {
         OPEN_WINDOW => send(TrayEvent::Open),
+        WM_HOTKEY => send(TrayEvent::Search),
         ICON_EVENT => match lparam.0 as u32 & 0xFFFF {
             NIN_SELECT | KEYBOARD_SELECT => send(TrayEvent::Open),
             WM_CONTEXTMENU => {
@@ -202,7 +252,7 @@ extern "system" fn on_message(
         // SAFETY: Passes on the values Windows called with.
         _ => unsafe {
             if message == RegisterWindowMessageW(w!("TaskbarCreated")) {
-                let _ = add_icon(window);
+                ICON_SHOWN.set(add_icon(window).is_ok());
             }
             return DefWindowProcW(window, message, wparam, lparam);
         },

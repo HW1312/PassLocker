@@ -19,16 +19,18 @@ mod installer;
 mod key;
 mod pipe;
 mod platform;
+mod quick;
 mod secrets;
 mod settings_page;
 mod setup_window;
+mod startup;
 mod theme;
 mod tray;
 mod update;
 mod updates;
 mod widgets;
 
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 
 use gpui_kit::{
     component::{Theme, TitleBar},
@@ -40,10 +42,12 @@ use app::{CloseModal, FocusSearch, LockNow, NewEntry, PassLocker};
 use setup_window::{Job, SetupWindow};
 
 const SETUP_NAME: &str = "passlocker-setup";
+const WAIT_FOR_TASKBAR: Duration = Duration::from_secs(60);
 
 struct Launch {
     directory: Option<PathBuf>,
     memory_protected: bool,
+    in_background: bool,
 }
 
 impl Global for Launch {}
@@ -73,8 +77,11 @@ fn setup_job(arguments: &[OsString]) -> Option<Job> {
 }
 
 pub fn open_app(cx: &mut App) -> Task<Result<()>> {
+    let in_background = cx.global::<Launch>().in_background;
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, frame::LOCKED, cx)),
+        show: !in_background,
+        focus: !in_background,
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -97,7 +104,13 @@ pub fn open_app(cx: &mut App) -> Task<Result<()>> {
             )
         });
         let directory = launch.directory.clone();
-        cx.new(|cx| PassLocker::new(directory, notice, window, cx))
+        cx.new(|cx| {
+            let mut app = PassLocker::new(directory, notice, window, cx);
+            if in_background && !app.has_icon() {
+                app.show_window(window, cx);
+            }
+            app
+        })
     });
     cx.spawn(async move |_| opened.await.map(|_| ()))
 }
@@ -114,10 +127,21 @@ fn main() -> ExitCode {
     let launch = Launch {
         memory_protected: platform::protect_process().is_ok(),
         directory,
+        in_background: arguments
+            .first()
+            .is_some_and(|argument| argument == startup::BACKGROUND),
     };
     let job = setup_job(&arguments);
-    if job.is_none() && launch.directory.as_deref().is_some_and(tray::open_running) {
+    let already_runs = if launch.in_background {
+        tray::is_running
+    } else {
+        tray::open_running
+    };
+    if job.is_none() && launch.directory.as_deref().is_some_and(already_runs) {
         return ExitCode::SUCCESS;
+    }
+    if launch.in_background {
+        platform::wait_for_taskbar(WAIT_FOR_TASKBAR);
     }
     gpui_kit::application()
         .with_assets(assets::AppAssets)
@@ -125,7 +149,9 @@ fn main() -> ExitCode {
             gpui_kit::init(cx);
             theme::apply(cx);
             Theme::global_mut(cx).notification.placement = Anchor::BottomRight;
+            let in_background = launch.in_background;
             cx.set_global(launch);
+            quick::bind_keys(cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-l", LockNow, None),
                 KeyBinding::new("ctrl-f", FocusSearch, None),
@@ -143,7 +169,9 @@ fn main() -> ExitCode {
                 None => open_app(cx),
             }
             .detach();
-            cx.activate(true);
+            if !in_background {
+                cx.activate(true);
+            }
         });
     ExitCode::SUCCESS
 }

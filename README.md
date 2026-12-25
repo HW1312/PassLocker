@@ -18,7 +18,11 @@ Written in Rust, with a user interface built on
   files, database and server logins, recovery codes, plus your own fields.
   Sort them into groups such as “GitHub” or “Project 1”, and those into
   environments such as production and staging
+- Quick search: press `Ctrl+Shift+Space` anywhere in Windows, type a few letters
+  and press Enter to copy the password. You can change the shortcut or turn it
+  off
 - Generator for passwords and passphrases
+- The last 10 passwords of an entry stay available after you change it
 - Import from Chrome, Edge and Brave: PassLocker lists all browser profiles,
   opens the one you pick and imports the export as soon as it is saved.
   Duplicates are detected, and entries are grouped by profile
@@ -28,7 +32,7 @@ Written in Rust, with a user interface built on
   codes, see below
 - Recovery key and the last 10 backups, all encrypted
 - Stays next to the clock when you close the window. Right-click the icon to
-  lock or quit
+  lock or quit. If you like, it starts there together with Windows
 - Updates from GitHub, installed with one click. The daily check is off
   until you allow it
 
@@ -159,7 +163,8 @@ content may still be recoverable for a while.
 The vault is stored in `%APPDATA%\PassLocker\vault.plk`, with backups next to it
 in `backups`. The format is described in [docs/FORMAT.md](docs/FORMAT.md). If you
 allow screenshots, an empty file named `screenshots-allowed` appears there, so
-that the unlock screen knows about it before the vault is open.
+that the unlock screen knows about it before the vault is open. For the same
+reason, `quick-search` holds the shortcut if you change it.
 
 ## Security issues
 

@@ -23,7 +23,7 @@ use crate::{
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Updates {
-    installed: bool,
+    pub installed: bool,
     available: Option<Release>,
     checking: bool,
     last_check: Option<Instant>,

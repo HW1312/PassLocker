@@ -31,6 +31,7 @@ use crate::{
     generator_page::GeneratorState,
     import_page::ImportState,
     platform::{self, ClipboardTicket},
+    quick::{QuickSearch, Shortcut},
     settings_page::SettingsState,
     tray::{Tray, TrayEvent},
     updates::Updates,
@@ -42,6 +43,7 @@ actions!(passlocker, [LockNow, FocusSearch, NewEntry, CloseModal]);
 const SECONDS_PER_MINUTE: u64 = if cfg!(feature = "ui-driver") { 3 } else { 60 };
 pub const NAVIGATION_WIDTH: Pixels = px(184.);
 const SCREENSHOTS_ALLOWED: &str = "screenshots-allowed";
+const QUICK_SEARCH: &str = "quick-search";
 const JUST_AFTER: Duration = Duration::from_millis(10);
 const CLEAR_CLIPBOARD_AFTER: Duration = Duration::from_secs(30);
 
@@ -75,6 +77,7 @@ pub struct Main {
     pub list_scroll: VirtualListScrollHandle,
     pub selected: Option<EntryId>,
     pub revealed: Option<(EntryId, usize)>,
+    pub shows_old_passwords: bool,
     pub editor: Option<Editor>,
     pub generator: GeneratorState,
     pub import: ImportState,
@@ -94,6 +97,9 @@ pub struct PassLocker {
     pub updates: Updates,
     pub directory: Option<PathBuf>,
     pub link: Link,
+    pub quick: QuickSearch,
+    pub shortcut: Option<Shortcut>,
+    pub shortcut_taken: bool,
     capture_blocked: bool,
     last_activity: Instant,
     clipboard: Option<(ClipboardTicket, Instant)>,
@@ -121,10 +127,7 @@ impl PassLocker {
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(until_next_second()).await;
-                if this
-                    .update_in(cx, |this, window, cx| this.tick(window, cx))
-                    .is_err()
-                {
+                if !in_main_window(&this, cx, Self::tick) {
                     break;
                 }
             }
@@ -155,6 +158,9 @@ impl PassLocker {
             updates: Updates::default(),
             directory,
             link: Link::default(),
+            quick: QuickSearch::default(),
+            shortcut: None,
+            shortcut_taken: false,
             capture_blocked: true,
             last_activity: Instant::now(),
             clipboard: None,
@@ -167,6 +173,8 @@ impl PassLocker {
             None => this.show_gate(window, cx),
         }
         this.listen_to_browsers(window, cx);
+        this.shortcut = this.saved_shortcut();
+        this.shortcut_taken = !this.listen_for(this.shortcut);
         this
     }
 
@@ -176,8 +184,9 @@ impl PassLocker {
             let this = this.clone();
             window
                 .spawn(async move |cx| {
-                    this.update_in(cx, |this, window, cx| this.on_tray(event, window, cx))
-                        .ok();
+                    in_main_window(&this, cx, |this, window, cx| {
+                        this.on_tray(event, window, cx)
+                    });
                 })
                 .detach();
         };
@@ -186,10 +195,8 @@ impl PassLocker {
 
     fn on_tray(&mut self, event: TrayEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            TrayEvent::Open => {
-                frame::open(&*window, cx);
-                window.activate_window();
-            }
+            TrayEvent::Open => self.show_window(window, cx),
+            TrayEvent::Search => self.toggle_quick_search(window, cx),
             TrayEvent::Lock => self.lock(window, cx),
             TrayEvent::Quit => {
                 self.before_exit(cx);
@@ -199,11 +206,58 @@ impl PassLocker {
         }
     }
 
+    pub fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick.after_unlock = false;
+        frame::open(&*window, cx);
+        window.activate_window();
+    }
+
+    pub fn has_icon(&self) -> bool {
+        self.tray.as_ref().is_some_and(Tray::is_visible)
+    }
+
+    fn listen_for(&self, shortcut: Option<Shortcut>) -> bool {
+        self.tray
+            .as_ref()
+            .is_none_or(|tray| tray.listen_for(shortcut).is_ok())
+    }
+
+    fn saved_shortcut(&self) -> Option<Shortcut> {
+        let note = self
+            .directory
+            .as_ref()
+            .and_then(|directory| std::fs::read_to_string(directory.join(QUICK_SEARCH)).ok());
+        Shortcut::from_note(note.as_deref())
+    }
+
+    pub fn set_shortcut(
+        &mut self,
+        shortcut: Option<Shortcut>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(directory) = &self.directory else {
+            return;
+        };
+        let note = Shortcut::to_note(shortcut);
+        if let Err(error) = std::fs::write(directory.join(QUICK_SEARCH), note) {
+            window.push_notification(
+                Notification::error(error.to_string()).title("Not saved"),
+                cx,
+            );
+            return;
+        }
+        self.shortcut = shortcut;
+        self.shortcut_taken = !self.listen_for(shortcut);
+        cx.notify();
+    }
+
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.tray.is_none() {
+        if !self.has_icon() {
             self.before_exit(cx);
             return true;
         }
+        self.quick.after_unlock = false;
         if let Some(main) = self.main() {
             main.revealed = None;
         }
@@ -243,6 +297,7 @@ impl PassLocker {
             group: None,
             selected: None,
             revealed: None,
+            shows_old_passwords: false,
             editor: None,
             generator: GeneratorState::new(window, cx),
             import: ImportState::default(),
@@ -262,6 +317,10 @@ impl PassLocker {
         window.focus(&self.focus, cx);
         self.sync_browser_link(window, cx);
         self.ask_about_updates(window, cx);
+        if std::mem::take(&mut self.quick.after_unlock) {
+            platform::hide(&*window);
+            self.open_quick_search(cx);
+        }
         cx.notify();
     }
 
@@ -298,17 +357,22 @@ impl PassLocker {
             .ok()
     }
 
+    pub fn copy_quietly(&mut self, text: &str) -> windows::core::Result<()> {
+        #[cfg(feature = "ui-driver")]
+        if let Some(file) = std::env::var_os("PASSLOCKER_TEST_CLIPBOARD") {
+            return Ok(std::fs::write(file, text)?);
+        }
+        let ticket = platform::copy_secret(text)?;
+        self.clipboard = Some((ticket, Instant::now() + CLEAR_CLIPBOARD_AFTER));
+        Ok(())
+    }
+
     pub fn copy(&mut self, what: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match platform::copy_secret(text) {
-            Ok(ticket) => {
-                self.clipboard = Some((ticket, Instant::now() + CLEAR_CLIPBOARD_AFTER));
-                window.push_notification(
-                    Notification::success(format!(
-                        "{what} copied. It will be cleared in 30 seconds."
-                    )),
-                    cx,
-                );
-            }
+        match self.copy_quietly(text) {
+            Ok(()) => window.push_notification(
+                Notification::success(format!("{what} copied. It will be cleared in 30 seconds.")),
+                cx,
+            ),
             Err(error) => window.push_notification(
                 Notification::error(format!("Copying failed: {}", error.message())),
                 cx,
@@ -322,6 +386,7 @@ impl PassLocker {
         }
         self.autosave(cx);
         self.clear_clipboard();
+        self.close_quick_search(cx);
         window.close_all_dialogs(cx);
         self.link.stop_asking();
         window.clear_notifications(cx);
@@ -721,6 +786,16 @@ impl Render for PassLocker {
             .child(title_bar)
             .child(content)
     }
+}
+
+pub fn in_main_window(
+    app: &WeakEntity<PassLocker>,
+    main_window: &mut AsyncWindowContext,
+    act: impl FnOnce(&mut PassLocker, &mut Window, &mut Context<PassLocker>),
+) -> bool {
+    main_window
+        .update(|window, cx| app.update(cx, |app, cx| act(app, window, cx)))
+        .is_ok_and(|done| done.is_ok())
 }
 
 fn until_next_second() -> Duration {

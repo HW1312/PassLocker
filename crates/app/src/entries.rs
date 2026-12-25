@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
     assets::IconName,
@@ -37,6 +37,7 @@ pub const PAGE_PADDING: Pixels = px(24.);
 pub const CARD_GAP: Pixels = px(12.);
 const CARD_HEIGHT: Pixels = px(130.);
 const HIDDEN: &str = "••••••••••••";
+const OLD_PASSWORDS: usize = 1000;
 
 pub fn columns(window: &Window, narrowest: Pixels) -> (usize, Pixels) {
     let available = window.viewport_size().width - NAVIGATION_WIDTH - PAGE_PADDING * 2.;
@@ -55,13 +56,31 @@ fn password(entry: &Entry) -> Option<Secret> {
     Some(entry.password.clone())
 }
 
+fn old_password(index: usize) -> impl Fn(&Entry) -> Option<Secret> {
+    move |entry| {
+        entry
+            .old_passwords
+            .get(index)
+            .map(|old| old.password.clone())
+    }
+}
+
+fn day(seconds: u64) -> String {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+        .map(|time| time.to_zoned_datetime(jiff::tz::TimeZone::system()))
+        .map(|time| time.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
 fn field_value(index: usize) -> impl Fn(&Entry) -> Option<Secret> {
     move |entry| entry.fields.get(index).map(|field| field.value.clone())
 }
 
 type Read = Box<dyn Fn(&Entry) -> Option<Secret>>;
 
-fn in_sentence(label: &str) -> String {
+pub fn in_sentence(label: &str) -> String {
     let mut letters = label.chars();
     match (letters.next(), letters.next()) {
         (Some(first), Some(second)) if !second.is_uppercase() => {
@@ -253,6 +272,40 @@ fn single_otp(import: vault_core::Result<otp::OtpImport>) -> Result<OtpAccount, 
     }
 }
 
+pub enum Picture {
+    Icon(Arc<RenderImage>),
+    Kind(EntryKind),
+    Letter,
+}
+
+impl Picture {
+    pub fn of(main: &Main, entry: &Entry) -> Self {
+        match main.icons.get(&site(&entry.url)) {
+            Some(icon) => Self::Icon(icon.clone()),
+            None if entry.is_secret() => Self::Kind(entry.kind),
+            None => Self::Letter,
+        }
+    }
+
+    pub fn tile(&self, title: &str, cx: &App) -> AnyElement {
+        match self {
+            Self::Icon(icon) => h_flex()
+                .size_8()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(gpui_kit::white())
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(img(icon.clone()).size_5())
+                .into_any_element(),
+            Self::Kind(kind) => kind_tile(*kind, cx).into_any_element(),
+            Self::Letter => letter_tile(title, cx).into_any_element(),
+        }
+    }
+}
+
 impl Main {
     pub fn visible(&self, cx: &App) -> Vec<&Entry> {
         let query = self.search.read(cx).value();
@@ -338,6 +391,7 @@ impl PassLocker {
         if let Some(main) = self.main() {
             main.selected = Some(id);
             main.revealed = None;
+            main.shows_old_passwords = false;
             cx.notify();
         }
     }
@@ -586,21 +640,7 @@ impl PassLocker {
     }
 
     pub fn entry_icon(&self, main: &Main, entry: &Entry, cx: &App) -> AnyElement {
-        match main.icons.get(&site(&entry.url)) {
-            Some(icon) => h_flex()
-                .size_8()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .bg(gpui_kit::white())
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(img(icon.clone()).size_5())
-                .into_any_element(),
-            None if entry.is_secret() => kind_tile(entry.kind, cx).into_any_element(),
-            None => letter_tile(&entry.title, cx).into_any_element(),
-        }
+        Picture::of(main, entry).tile(&entry.title, cx)
     }
 
     pub fn entries_page(
@@ -1156,6 +1196,78 @@ impl PassLocker {
                     copy("copy-password", "Password", password).into_any_element(),
                 ],
             ));
+        }
+        if !entry.old_passwords.is_empty() {
+            let shown = main.shows_old_passwords;
+            let (icon, verb) = if shown {
+                (IconName::ChevronUp, "Hide")
+            } else {
+                (IconName::ChevronDown, "Show")
+            };
+            let toggle = Button::new("old-passwords")
+                .ghost()
+                .icon(icon)
+                .accessibility_label(format!("{verb} previous passwords"))
+                .tooltip(format!("{verb} previous passwords"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(main) = this.main() {
+                        main.shows_old_passwords = !main.shows_old_passwords;
+                        main.revealed = None;
+                        cx.notify();
+                    }
+                }));
+            let kept = entry.old_passwords.len();
+            fields = fields.child(field(
+                "Previous passwords".into(),
+                text(&format!("{kept} kept")),
+                vec![toggle.into_any_element()],
+            ));
+        }
+        for (index, old) in entry
+            .old_passwords
+            .iter()
+            .enumerate()
+            .filter(|_| main.shows_old_passwords)
+        {
+            let shown = main.revealed == Some((entry_id, OLD_PASSWORDS + index));
+            let value = if shown {
+                div()
+                    .w_full()
+                    .font_family("Consolas")
+                    .child(old.password.expose().to_owned())
+                    .into_any_element()
+            } else {
+                text(HIDDEN)
+            };
+            let (icon, verb) = if shown {
+                (IconName::EyeOff, "Hide")
+            } else {
+                (IconName::Eye, "Show")
+            };
+            let toggle = Button::new(("reveal-old", index))
+                .ghost()
+                .icon(icon)
+                .accessibility_label(format!("{verb} previous password"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_revealed(entry_id, OLD_PASSWORDS + index, cx)
+                }));
+            let copy = Button::new(("copy-old", index))
+                .ghost()
+                .icon(IconName::Copy)
+                .accessibility_label("Copy previous password")
+                .tooltip("Copy previous password")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let read = old_password(index);
+                    this.copy_field(entry_id, "Previous password", read, window, cx)
+                }));
+            fields = fields.child(
+                field(
+                    format!("Used until {}", day(old.replaced_at)).into(),
+                    value,
+                    vec![toggle.into_any_element(), copy.into_any_element()],
+                )
+                .pl_4(),
+            );
         }
         for (index, item) in entry.fields.iter().enumerate() {
             let label = item.label.clone();

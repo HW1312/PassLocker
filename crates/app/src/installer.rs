@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    extension, platform,
+    extension, platform, startup,
     update::{self, Release},
 };
 
@@ -164,6 +164,7 @@ pub fn uninstall() -> Result<(), String> {
     let program = installed_program().ok_or("PassLocker is not installed.")?;
     elevated(&program, REMOVE)?;
     extension::unregister();
+    let _ = startup::turn_off();
     Ok(())
 }
 

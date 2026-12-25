@@ -10,8 +10,12 @@ use std::{
 };
 
 use gpui_kit::{
+    assets::IconName,
     component::{
-        StyledExt, WindowExt, button::ButtonVariant, notification::Notification, switch::Switch,
+        StyledExt, WindowExt,
+        button::{Button, ButtonVariant},
+        notification::Notification,
+        switch::Switch,
     },
     prelude::*,
     *,
@@ -22,14 +26,16 @@ use vault_core::{Entry, EntryId, Secret, Website, unix_now};
 use windows::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, PROCESS_CREATION_FLAGS};
 
 use crate::{
-    app::{Main, PassLocker},
-    browsers, frame, pipe,
+    app::{Main, PassLocker, in_main_window},
+    browsers, pipe,
     platform::{self, Program},
     tray,
-    widgets::{card, hint},
+    widgets::{card, hint, row},
 };
 
 const EXTENSION: &str = "chrome-extension://kahpjfnhgneofpgjlnpficcgdgefcncd/";
+const STORE: &str =
+    "https://chromewebstore.google.com/detail/passlocker/kahpjfnhgneofpgjlnpficcgdgefcncd";
 const HOST: &str = "com.hw1312.passlocker";
 const MANIFEST: &str = "browser-extension.json";
 const REPLY_LIMIT: Duration = Duration::from_secs(5);
@@ -248,11 +254,11 @@ impl PassLocker {
         }
         self.link.listening = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(question) = questions.recv().await {
-                let answered = this.update_in(cx, |this, window, cx| {
+                let answered = in_main_window(&this, cx, |this, window, cx| {
                     let answer = this.answer(&question, window, cx);
                     let _ = question.reply.try_send(answer);
                 });
-                if answered.is_err() {
+                if !answered {
                     return;
                 }
             }
@@ -349,8 +355,7 @@ impl PassLocker {
     }
 
     fn ask_to_allow(&mut self, browser: Program, window: &mut Window, cx: &mut Context<Self>) {
-        frame::open(&*window, cx);
-        window.activate_window();
+        self.show_window(window, cx);
         if std::mem::replace(&mut self.link.asking, true) {
             return;
         }
@@ -395,6 +400,16 @@ impl PassLocker {
                     .on_change(cx.listener(|this, on: &bool, window, cx| {
                         this.set_browser_extension(*on, window, cx)
                     })),
+            )
+            .child(
+                row().child(
+                    Button::new("get-extension")
+                        .outline()
+                        .icon(IconName::ExternalLink)
+                        .label("Get the extension")
+                        .tooltip("Opens the Chrome Web Store in your browser")
+                        .on_click(|_, _, cx| cx.open_url(STORE)),
+                ),
             )
     }
 }
