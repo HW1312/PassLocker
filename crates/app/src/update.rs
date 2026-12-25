@@ -11,7 +11,7 @@ const MAX_NEWEST: usize = 1024;
 const MAX_SETUP: usize = 200 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version([u32; 3]);
+pub struct Version(pub [u32; 3]);
 
 impl FromStr for Version {
     type Err = ();

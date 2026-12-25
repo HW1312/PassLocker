@@ -1,4 +1,4 @@
-import { HOST, SAVING, WEBSITES, readSettings, replaceBrowserQuestion } from "./settings.js";
+import { HOST, SAVING, VERSION, WEBSITES, readSettings, replaceBrowserQuestion } from "./settings.js";
 import { markShown, staysVisible, watchVisibility } from "./visible.js";
 
 const DOWNLOAD = "https://github.com/HW1312/PassLocker/releases/latest";
@@ -51,7 +51,7 @@ function ask(message) {
   if (!port) connect();
   return new Promise((resolve, reject) => {
     unanswered.push({ resolve, reject });
-    port.postMessage(message);
+    port.postMessage({ ...message, version: VERSION });
   });
 }
 
@@ -156,7 +156,7 @@ function showProblem(status) {
   const notConnected = () =>
     message(
       "PassLocker is not connected",
-      "This extension needs the free PassLocker app for Windows.\nAlready installed? Turn on “Allow the browser extension” in its settings.",
+      "This extension needs the free PassLocker app for Windows.\nAlready installed? Update it and turn on “Allow the browser extension” in its settings.",
       link("Get PassLocker", DOWNLOAD),
     );
   show((problems[status] ?? notConnected)());

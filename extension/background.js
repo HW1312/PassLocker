@@ -1,4 +1,4 @@
-import { HOST, WEBSITES, readSettings, replaceBrowserQuestion } from "./settings.js";
+import { HOST, VERSION, WEBSITES, readSettings, replaceBrowserQuestion } from "./settings.js";
 
 const FIELDS = "login-fields";
 const SAVING = "save-logins";
@@ -88,7 +88,7 @@ async function forgetLater() {
 
 async function askApp(message) {
   try {
-    return await chrome.runtime.sendNativeMessage(HOST, message);
+    return await chrome.runtime.sendNativeMessage(HOST, { ...message, version: VERSION });
   } catch {
     return { status: "not_connected" };
   }

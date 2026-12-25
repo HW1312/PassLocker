@@ -40,6 +40,9 @@ extension brings it back. The website's icon next to the question comes from the
 browser itself and is not downloaded. If you choose "Never on this website", the
 app remembers the name of the website in your vault.
 
+With every question the extension tells the app its own version number, so that
+the app can say when the extension is out of date.
+
 While that switch is off, the extension does not read what you type. It keeps no
 history. The only things it stores in the browser are that you have agreed to
 the explanation shown on first use and which of the two switches are on. If you

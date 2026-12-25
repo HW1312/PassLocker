@@ -12,7 +12,7 @@ use std::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        StyledExt, WindowExt,
+        ActiveTheme, Icon, StyledExt, WindowExt,
         button::{Button, ButtonVariant},
         notification::Notification,
         switch::Switch,
@@ -30,6 +30,7 @@ use crate::{
     browsers, pipe,
     platform::{self, Program},
     tray,
+    update::Version,
     widgets::{card, hint, row},
 };
 
@@ -38,6 +39,8 @@ const STORE: &str =
     "https://chromewebstore.google.com/detail/passlocker/kahpjfnhgneofpgjlnpficcgdgefcncd";
 const HOST: &str = "com.hw1312.passlocker";
 const MANIFEST: &str = "browser-extension.json";
+const NEEDED: Version = Version([1, 1, 0]);
+const WAIT_FOR_IT: &str = "Filling in still works, new features may not. Your browser updates it by itself. If the Chrome Web Store does not have the new version yet, Google is still reviewing it, so just wait a few days.";
 const REPLY_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
@@ -80,6 +83,17 @@ impl Message {
     fn is_quiet(&self) -> bool {
         matches!(self, Self::Find { quiet: true, .. } | Self::Check(_))
     }
+}
+
+#[derive(Deserialize)]
+struct Sender {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+fn sent_version(message: &str) -> Option<Version> {
+    let sender: Sender = serde_json::from_str(message).ok()?;
+    sender.version?.parse().ok()
 }
 
 #[derive(Deserialize)]
@@ -176,6 +190,7 @@ impl Answer {
 pub struct Question {
     browser: Program,
     message: Message,
+    version: Option<Version>,
     reply: mpsc::SyncSender<Answer>,
 }
 
@@ -184,12 +199,24 @@ pub struct Link {
     listening: Option<Task<()>>,
     allowed: HashSet<Program>,
     asking: bool,
+    versions: BTreeMap<String, Option<Version>>,
+    warned: bool,
 }
 
 impl Link {
     pub fn stop_asking(&mut self) {
         self.asking = false;
     }
+}
+
+struct OutOfDate;
+
+fn outdated(browser: &str, version: Option<Version>) -> String {
+    let found = version.map_or_else(
+        || "an old version".to_owned(),
+        |old| format!("version {old}"),
+    );
+    format!("The extension in {browser} is {found}. This PassLocker needs {NEEDED}.")
 }
 
 fn pipe_name(directory: &Path) -> String {
@@ -287,6 +314,7 @@ impl PassLocker {
             let question = Question {
                 browser: browser_behind(helper)?,
                 message: serde_json::from_str(message.expose()).ok()?,
+                version: sent_version(message.expose()),
                 reply,
             };
             sender.send_blocking(question).ok()?;
@@ -336,6 +364,7 @@ impl PassLocker {
 
     fn set_browser_extension(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.link.allowed.clear();
+        self.link.versions.clear();
         self.commit(window, cx, |vault| {
             vault.data.browser_extension = on;
             Ok(())
@@ -356,6 +385,10 @@ impl PassLocker {
         if !main.vault.data.browser_extension {
             return Answer::TurnedOff;
         }
+        self.note_version(question, window, cx);
+        let Some(main) = self.main() else {
+            return Answer::Locked;
+        };
         if !allowed {
             if !question.message.is_quiet() {
                 self.ask_to_allow(question.browser.clone(), window, cx);
@@ -452,6 +485,33 @@ impl PassLocker {
         }
     }
 
+    fn note_version(&mut self, question: &Question, window: &mut Window, cx: &mut Context<Self>) {
+        let name = browsers::name_of(&question.browser);
+        let seen = self.link.versions.insert(name.clone(), question.version);
+        if seen != Some(question.version) {
+            cx.notify();
+        }
+        if self
+            .link
+            .versions
+            .values()
+            .all(|version| *version >= Some(NEEDED))
+        {
+            window.remove_notification::<OutOfDate>(cx);
+        } else if !std::mem::replace(&mut self.link.warned, true) {
+            window.push_notification(
+                Notification::warning(format!(
+                    "{} {WAIT_FOR_IT}",
+                    outdated(&name, question.version)
+                ))
+                .id::<OutOfDate>()
+                .title("Extension out of date")
+                .autohide(false),
+                cx,
+            );
+        }
+    }
+
     fn ask_to_allow(&mut self, browser: Program, window: &mut Window, cx: &mut Context<Self>) {
         self.show_window(window, cx);
         if std::mem::replace(&mut self.link.asking, true) {
@@ -484,6 +544,35 @@ impl PassLocker {
         });
     }
 
+    fn version_lines(&self, cx: &App) -> Vec<Div> {
+        let versions = &self.link.versions;
+        let mut lines: Vec<_> = versions
+            .iter()
+            .map(|(name, version)| {
+                let (icon, color, text) = match version {
+                    Some(version) if *version >= NEEDED => (
+                        IconName::CircleCheck,
+                        cx.theme().success,
+                        format!("The extension in {name} is up to date ({version})."),
+                    ),
+                    _ => (
+                        IconName::TriangleAlert,
+                        cx.theme().warning,
+                        outdated(name, *version),
+                    ),
+                };
+                row()
+                    .w_full()
+                    .child(Icon::new(icon).size_4().flex_none().text_color(color))
+                    .child(div().text_sm().flex_1().min_w_0().child(text))
+            })
+            .collect();
+        if versions.values().any(|version| *version < Some(NEEDED)) {
+            lines.push(hint(WAIT_FOR_IT, cx));
+        }
+        lines
+    }
+
     pub fn extension_card(&self, main: &Main, cx: &mut Context<Self>) -> Div {
         card(cx)
             .child(div().font_semibold().child("Browser extension"))
@@ -509,6 +598,7 @@ impl PassLocker {
                         .on_click(|_, _, cx| cx.open_url(STORE)),
                 ),
             )
+            .children(self.version_lines(cx))
             .when(!main.vault.data.never_save.is_empty(), |card| {
                 let websites = main.vault.data.never_save.join(", ");
                 card.child(
@@ -532,5 +622,24 @@ impl PassLocker {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NEEDED, sent_version};
+
+    #[test]
+    fn the_extension_in_this_folder_is_new_enough() {
+        let manifest = include_str!("../../../extension/manifest.json");
+        assert!(sent_version(manifest) >= Some(NEEDED));
+    }
+
+    #[test]
+    fn messages_without_a_version_are_old() {
+        assert_eq!(sent_version(r#"{"type":"open"}"#), None);
+        assert_eq!(sent_version(r#"{"type":"open","version":"new"}"#), None);
+        assert!(sent_version(r#"{"type":"open","version":"1.0.0"}"#) < Some(NEEDED));
+        assert!(sent_version(r#"{"type":"open","version":"1.10.0"}"#) > Some(NEEDED));
     }
 }

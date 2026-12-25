@@ -1,3 +1,4 @@
+export const VERSION = chrome.runtime.getManifest().version;
 export const HOST = "com.hw1312.passlocker";
 export const WEBSITES = { origins: ["https://*/*"] };
 export const BROWSER_QUESTION = { permissions: ["privacy"] };
