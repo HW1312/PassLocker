@@ -21,7 +21,6 @@ use gpui_kit::{
 use vault_core::{EntryId, Source, StoreState, Vault, VaultStore, import::site};
 
 use crate::{
-    assets::LOGO,
     browsers::{self, Browser, ExportWatch},
     drag,
     entries::Editor,
@@ -37,7 +36,7 @@ use crate::{
     settings_page::SettingsState,
     tray::{Tray, TrayEvent},
     updates::Updates,
-    widgets::text_input,
+    widgets::{text_input, wordmark},
 };
 
 actions!(passlocker, [LockNow, FocusSearch, NewEntry, CloseModal]);
@@ -708,15 +707,22 @@ impl PassLocker {
                     .h(px(36.))
                     .flex_none()
                     .items_center()
-                    .gap_2()
-                    .px_3()
+                    .justify_between()
+                    .pl_3()
+                    .pr_1()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(wordmark(px(17.), cx))
                     .child(
-                        Icon::empty()
-                            .path(LOGO)
-                            .size_5()
-                            .text_color(cx.theme().link),
-                    )
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("PassLocker")),
+                        div().occlude().child(
+                            Button::new("lock")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Lock)
+                                .accessibility_label("Lock")
+                                .tooltip("Lock PassLocker (Ctrl+L)")
+                                .on_click(cx.listener(|this, _, window, cx| this.lock(window, cx))),
+                        ),
+                    ),
             )
             .child(pages)
             .children(update.map(|button| div().flex_none().mb_1().child(button)))
@@ -726,15 +732,6 @@ impl PassLocker {
                 "Settings".into(),
                 Section::Settings,
             ))
-            .child(
-                Button::new("lock")
-                    .ghost()
-                    .w_full()
-                    .accessibility_label("Lock")
-                    .child(nav_content(IconName::Lock, "Lock".into()))
-                    .tooltip("Ctrl+L")
-                    .on_click(cx.listener(|this, _, window, cx| this.lock(window, cx))),
-            )
     }
 }
 
@@ -777,6 +774,10 @@ impl Render for PassLocker {
                 .into_any_element(),
         };
         let small = frame::is_small();
+        let beside_navigation = match &self.screen {
+            Screen::Main(_) => NAVIGATION_WIDTH,
+            _ => px(0.),
+        };
         let title_bar = TitleBar::new()
             .window_controls(!small)
             .bg(cx.theme().transparent)
@@ -816,7 +817,14 @@ impl Render for PassLocker {
             .relative()
             .child(drag::drag_anywhere())
             .child(content)
-            .child(div().absolute().top_0().left_0().w_full().child(title_bar))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(beside_navigation)
+                    .right_0()
+                    .child(title_bar),
+            )
     }
 }
 

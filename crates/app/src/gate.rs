@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
+        ActiveTheme, Disableable, Sizable, WindowExt,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         checkbox::Checkbox,
         h_flex,
@@ -19,10 +19,11 @@ use vault_core::{Error, KdfParams, RecoveryKey, Secret, Vault, VaultStore, store
 
 use crate::{
     app::{PassLocker, Screen, submit_button},
-    assets::LOGO,
     dial::{Dial, Mood},
     key::{self, key},
-    widgets::{card, error_line, heading, hint, labeled, password_input, read_secret, row},
+    widgets::{
+        card, error_line, heading, hint, labeled, password_input, read_secret, row, wordmark,
+    },
 };
 
 pub struct Setup {
@@ -499,7 +500,7 @@ impl PassLocker {
                 window,
                 cx,
             ))
-            .child(heading("PassLocker").mt_6())
+            .child(div().mt_6().child(wordmark(px(22.), cx)))
             .child(status.mt_1().text_sm().text_center())
             .children(
                 unlock
@@ -560,7 +561,7 @@ impl PassLocker {
                 .child(heading("PassLocker cannot start"))
                 .child(message.clone()),
             Screen::Setup(setup) => form
-                .child(brand())
+                .child(wordmark(px(30.), cx))
                 .child(heading("Create vault"))
                 .child(hint(
                     "This password protects all the others. Use several random words and do not use it anywhere else.",
@@ -706,19 +707,4 @@ impl PassLocker {
                     .child(form),
             )
     }
-}
-
-fn brand() -> Div {
-    row()
-        .gap_3()
-        .child(
-            h_flex()
-                .size_12()
-                .items_center()
-                .justify_center()
-                .rounded_xl()
-                .bg(rgb(0x1A2238))
-                .child(Icon::empty().path(LOGO).size_6().text_color(rgb(0x7DAEFF))),
-        )
-        .child(div().text_2xl().font_semibold().child("PassLocker"))
 }

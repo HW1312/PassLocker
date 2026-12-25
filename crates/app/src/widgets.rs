@@ -12,6 +12,11 @@ use gpui_kit::{
 };
 use vault_core::Secret;
 
+use crate::assets::LOGO;
+
+const LOGO_SIZE: f32 = 1.;
+const LOGO_MARGIN: f32 = 0.16;
+
 pub fn password_input(
     placeholder: &'static str,
     window: &mut Window,
@@ -60,6 +65,30 @@ pub fn heading(title: impl Into<SharedString>) -> Div {
         .text_xl()
         .font_weight(FontWeight::SEMIBOLD)
         .child(title.into())
+}
+
+pub fn wordmark(size: Pixels, cx: &App) -> impl IntoElement {
+    let logo = size * LOGO_SIZE;
+    h_flex()
+        .id("wordmark")
+        .role(Role::Image)
+        .aria_label("PassLocker")
+        .flex_none()
+        .items_center()
+        .text_size(size)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(
+            Icon::empty()
+                .path(LOGO)
+                .size(logo)
+                .ml(logo * -LOGO_MARGIN)
+                .text_color(cx.theme().link),
+        )
+        .child(
+            div()
+                .ml(logo * -LOGO_MARGIN + size * 0.08)
+                .child("assLocker"),
+        )
 }
 
 pub fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
