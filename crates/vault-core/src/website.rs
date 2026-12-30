@@ -44,6 +44,14 @@ impl Website {
         }
     }
 
+    pub fn fit_of(&self, entry: &Entry) -> Option<Fit> {
+        entry.websites().filter_map(|saved| self.fit(saved)).min()
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.0.scheme() == "https" || self.is_this_computer()
+    }
+
     pub fn host(&self) -> String {
         without_www(self.0.host_str().unwrap_or_default()).to_owned()
     }
@@ -62,6 +70,16 @@ impl Website {
     }
 }
 
+pub fn domain(address: &str) -> Option<String> {
+    let website = Website::saved(address)?;
+    let host = website.host();
+    let owned = match website.0.host()? {
+        Host::Domain(_) => psl::domain_str(&host),
+        Host::Ipv4(_) | Host::Ipv6(_) => None,
+    };
+    Some(owned.unwrap_or(&host).to_owned())
+}
+
 fn without_www(host: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
@@ -71,7 +89,7 @@ impl VaultData {
         let mut found: Vec<_> = self
             .active()
             .filter(|entry| !entry.is_secret())
-            .filter_map(|entry| Some((website.fit(&entry.url)?, entry)))
+            .filter_map(|entry| Some((website.fit_of(entry)?, entry)))
             .collect();
         found.sort_by_cached_key(|(fit, entry)| {
             (
@@ -177,6 +195,30 @@ mod tests {
         }
         assert_eq!(fit("https://example.com", "android://x@com.example/"), None);
         assert_eq!(fit("https://example.com", ""), None);
+    }
+
+    #[test]
+    fn every_website_of_a_login_counts() {
+        let mut entry = Entry::new("Shop", 1).unwrap();
+        entry.url = "https://shop.de".into();
+        entry.more_urls = vec!["https://www.shop.com".into(), "id.shop.de".into()];
+        let fit = |page: &str| Website::parse(page).unwrap().fit_of(&entry);
+        assert_eq!(fit("https://shop.com/login"), Some(Fit::SameHost));
+        assert_eq!(fit("https://id.shop.de"), Some(Fit::SameHost));
+        assert_eq!(fit("https://pay.shop.com"), Some(Fit::SameDomain));
+        assert_eq!(fit("https://shop.net"), None);
+        assert_eq!(fit("http://shop.com"), None);
+    }
+
+    #[test]
+    fn a_domain_is_the_part_somebody_owns() {
+        assert_eq!(
+            domain("https://my.shop.co.uk/x").as_deref(),
+            Some("shop.co.uk")
+        );
+        assert_eq!(domain("shop.test").as_deref(), Some("shop.test"));
+        assert_eq!(domain("http://192.168.1.1").as_deref(), Some("192.168.1.1"));
+        assert_eq!(domain(""), None);
     }
 
     #[test]

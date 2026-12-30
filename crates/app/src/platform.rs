@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -13,11 +13,13 @@ use windows::{
         Foundation::{
             CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
             ERROR_SUCCESS, FILETIME, GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LPARAM, LocalFree,
-            POINT,
+            POINT, RECT,
         },
         Graphics::Gdi::{
-            BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-            MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC,
+            BI_BITFIELDS, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+            GetDIBits, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC,
+            SRCCOPY, SelectObject,
         },
         Security::{
             Authorization::{
@@ -32,15 +34,15 @@ use windows::{
                 CoTaskMemFree, CoUninitialize, IPersistFile,
             },
             DataExchange::{
-                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-                RegisterClipboardFormatW, SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+                OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
             },
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
                 TH32CS_SNAPPROCESS,
             },
             LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Registry::{
                 HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ,
                 REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW,
@@ -59,8 +61,8 @@ use windows::{
         UI::{
             Shell::{
                 FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
-                FOLDERID_ProgramFiles, IShellLinkW, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC,
-                SEE_MASK_NOCLOSEPROCESS, SHDefExtractIconW, SHELLEXECUTEINFOW,
+                FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, IShellLinkW, KF_FLAG_DEFAULT,
+                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHDefExtractIconW, SHELLEXECUTEINFOW,
                 SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
             },
             WindowsAndMessaging::{
@@ -75,6 +77,8 @@ use windows::{
 };
 
 const CF_UNICODETEXT: u32 = 13;
+const CF_DIB: u32 = 8;
+const BMP_HEADER: usize = 14;
 
 pub fn protect_process() -> Result<()> {
     let rules = w!("D:P(A;;0x101001;;;OW)(A;;GA;;;SY)");
@@ -216,12 +220,148 @@ pub fn copy_secret(text: &str) -> Result<ClipboardTicket> {
     Ok(ClipboardTicket(unsafe { GetClipboardSequenceNumber() }))
 }
 
+pub fn is_still_copied(ticket: ClipboardTicket) -> bool {
+    // SAFETY: Only asks for a number.
+    unsafe { GetClipboardSequenceNumber() == ticket.0 }
+}
+
 pub fn clear_clipboard(ticket: ClipboardTicket) {
-    if unsafe { GetClipboardSequenceNumber() } != ticket.0 {
+    if !is_still_copied(ticket) {
         return;
     }
     if let Ok(_clipboard) = OpenedClipboard::open() {
         let _ = unsafe { EmptyClipboard() };
+    }
+}
+
+pub fn clipboard_picture() -> Option<Vec<u8>> {
+    let _clipboard = OpenedClipboard::open().ok()?;
+    // SAFETY: Windows owns the block, which stays valid while the clipboard is open.
+    let picture = unsafe {
+        let block = HGLOBAL(GetClipboardData(CF_DIB).ok()?.0);
+        let start = GlobalLock(block).cast::<u8>();
+        if start.is_null() {
+            return None;
+        }
+        let picture = std::slice::from_raw_parts(start, GlobalSize(block)).to_vec();
+        let _ = GlobalUnlock(block);
+        picture
+    };
+    bmp_file(&picture)
+}
+
+/// The clipboard holds a bitmap without the header that a file starts with.
+fn bmp_file(picture: &[u8]) -> Option<Vec<u8>> {
+    let number = |at: usize| Some(u32::from_le_bytes(*picture.get(at..)?.first_chunk()?));
+    let (header, compression, used) = (number(0)?, number(16)?, number(32)?);
+    let bits = u16::from_le_bytes(*picture.get(14..)?.first_chunk()?);
+    let colors = match (used, bits) {
+        (0, 1..=8) => 1 << bits,
+        (used, _) => used,
+    };
+    let is_plain = header as usize == size_of::<BITMAPINFOHEADER>();
+    let masks = if is_plain && compression == BI_BITFIELDS.0 {
+        12
+    } else {
+        0
+    };
+    let before = u32::try_from(BMP_HEADER).ok()?;
+    let pixels = colors
+        .checked_mul(4)?
+        .checked_add(masks)?
+        .checked_add(header)?
+        .checked_add(before)?;
+    let length = u32::try_from(picture.len()).ok()?.checked_add(before)?;
+    let mut file = Vec::with_capacity(length as usize);
+    file.extend(b"BM");
+    for number in [length, 0, pixels] {
+        file.extend(number.to_le_bytes());
+    }
+    file.extend(picture);
+    Some(file)
+}
+
+pub struct Screen {
+    pub width: u32,
+    pub height: u32,
+    pub brightness: Vec<u8>,
+}
+
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn note(_: HMONITOR, _: HDC, place: *mut RECT, found: LPARAM) -> BOOL {
+        // SAFETY: `found` points to the list below, which outlives the enumeration.
+        unsafe { (*(found.0 as *mut Vec<RECT>)).push(*place) };
+        true.into()
+    }
+    let mut places: Vec<RECT> = Vec::new();
+    // SAFETY: `note` only runs during this call and is the only one using `places`.
+    let _ =
+        unsafe { EnumDisplayMonitors(None, None, Some(note), LPARAM(&raw mut places as isize)) };
+    places.into_iter().filter_map(picture_of).collect()
+}
+
+fn picture_of(place: RECT) -> Option<Screen> {
+    let (width, height) = (place.right - place.left, place.bottom - place.top);
+    let (columns, rows) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    let mut pixels = vec![0u8; columns as usize * rows as usize * 4];
+    // SAFETY: All handles are released here and the buffer has the size in the header.
+    let lines = unsafe {
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let before = SelectObject(memory, bitmap.into());
+        let source = Some(screen);
+        let copied = BitBlt(
+            memory, 0, 0, width, height, source, place.left, place.top, SRCCOPY,
+        );
+        SelectObject(memory, before);
+        let lines = if copied.is_ok() {
+            GetDIBits(
+                screen,
+                bitmap,
+                0,
+                rows,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut top_down(width, height),
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        lines
+    };
+    let brightness = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| {
+            let [blue, green, red, _] = pixel.map(u32::from);
+            ((red * 299 + green * 587 + blue * 114) / 1000) as u8
+        })
+        .collect();
+    pixels.fill(0);
+    std::hint::black_box(&pixels);
+    (lines == height).then_some(Screen {
+        width: columns,
+        height: rows,
+        brightness,
+    })
+}
+
+fn top_down(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -319,6 +459,23 @@ pub fn export_folders() -> Vec<PathBuf> {
 
 pub fn program_files() -> Option<PathBuf> {
     known_folder(&FOLDERID_ProgramFiles)
+}
+
+pub fn only_admins_can_change(program: &Path) -> bool {
+    let folders = [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86];
+    cfg!(feature = "ui-driver")
+        || folders
+            .into_iter()
+            .filter_map(known_folder)
+            .any(|folder| is_inside(program, &folder))
+}
+
+fn is_inside(program: &Path, folder: &Path) -> bool {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let has_detours = program
+        .components()
+        .any(|part| matches!(part, Component::ParentDir));
+    !has_detours && lower(program).starts_with(lower(folder))
 }
 
 pub fn start_menu() -> Option<PathBuf> {
@@ -610,17 +767,7 @@ pub fn program_icon(program: &Path, size: u32) -> Option<Vec<u8>> {
         read.ok()?;
 
         let mut pixels = vec![0u8; (size * size * 4) as usize];
-        let mut header = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size as i32,
-                biHeight: -(size as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut header = top_down(size as i32, size as i32);
         let screen = GetDC(None);
         let lines = GetDIBits(
             screen,
@@ -642,7 +789,7 @@ pub fn program_icon(program: &Path, size: u32) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use windows::Win32::System::{
-        DataExchange::{GetClipboardData, IsClipboardFormatAvailable},
+        DataExchange::IsClipboardFormatAvailable,
         StationsAndDesktops::{CreateWindowStationW, SetProcessWindowStation},
     };
 
@@ -711,6 +858,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "only measures how long reading the real screens takes"]
+    fn screen_reading_timing() {
+        let start = std::time::Instant::now();
+        let screens = screens();
+        assert!(!screens.is_empty());
+        println!("{} screens read in {:?}", screens.len(), start.elapsed());
+        for screen in screens {
+            let shades: std::collections::HashSet<u8> = screen.brightness.iter().copied().collect();
+            let start = std::time::Instant::now();
+            let _ =
+                vault_core::otp::parse_qr_pixels(screen.width, screen.height, screen.brightness);
+            let (width, height) = (screen.width, screen.height);
+            println!(
+                "{width}x{height}, {} shades, searched in {:?}",
+                shades.len(),
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn only_programs_in_protected_folders_count() {
+        let inside = |program: &str| is_inside(Path::new(program), Path::new(r"C:\Program Files"));
+        assert!(inside(
+            r"c:\program files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(!inside(r"C:\Program Files Fake\chrome.exe"));
+        assert!(!inside(r"C:\Program Files\..\Users\me\chrome.exe"));
+        assert!(!inside(r"C:\Users\me\AppData\Local\chrome.exe"));
+    }
+
+    #[test]
     fn copies_are_marked_private_and_cleared_only_if_still_ours() {
         const FULL_ACCESS: u32 = 0x000F_037F;
         unsafe {
@@ -734,5 +913,21 @@ mod tests {
         assert_eq!(clipboard_text().as_deref(), Some("something else"));
         clear_clipboard(second);
         assert_eq!(clipboard_text(), None);
+
+        assert_eq!(clipboard_picture(), None);
+        let picture: Vec<u8> = [40u32, 1, 1, 32 << 16 | 1, 0, 0, 0, 0, 0, 0, 0x00FF_FFFF]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        {
+            let clipboard = OpenedClipboard::open().unwrap();
+            unsafe { EmptyClipboard() }.unwrap();
+            clipboard.set(CF_DIB, &picture).unwrap();
+        }
+        let file = clipboard_picture().unwrap();
+        assert_eq!(&file[..2], b"BM");
+        assert_eq!(file[10..14], 54u32.to_le_bytes());
+        assert_eq!(file[14..][..picture.len()], picture);
+        assert_eq!(bmp_file(&picture[..20]), None);
     }
 }

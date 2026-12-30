@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use zeroize::Zeroize;
 
-use crate::{Entry, EntryId, Error, Result, Secret, Source, VaultData, otp::OtpAccount};
+use crate::{
+    Entry, EntryId, Error, Result, Secret, Source, VaultData,
+    otp::{self, OtpAccount, OtpConfig},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportStatus {
@@ -16,12 +19,14 @@ pub struct ImportItem {
     pub entry: Entry,
     pub status: ImportStatus,
     pub same_as: Option<EntryId>,
+    pub unusable_code: Option<Secret>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ImportPreview {
     pub items: Vec<ImportItem>,
     pub empty_rows: usize,
+    pub codes: usize,
 }
 
 impl ImportPreview {
@@ -32,11 +37,32 @@ impl ImportPreview {
             .count()
     }
 
+    pub fn unusable_codes(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.unusable_code.is_some())
+            .count()
+    }
+
     pub fn apply(self, data: &mut VaultData, source: Option<&Source>, now: u64) -> Result<usize> {
         let mut added = 0;
-        for item in self.items {
+        for mut item in self.items {
+            if let Some(code) = &item.unusable_code {
+                let entry = match item.same_as {
+                    Some(id) => data.get_mut(id)?,
+                    None => &mut item.entry,
+                };
+                entry.notes = with_unusable_code(&entry.notes, code);
+            }
             let id = match item.same_as {
-                Some(id) => id,
+                Some(id) => {
+                    let known = data.get_mut(id)?;
+                    if known.otp.is_none() && item.entry.otp.is_some() {
+                        known.otp = item.entry.otp;
+                        known.updated_at = now;
+                    }
+                    id
+                }
                 None => {
                     let id = item.entry.id;
                     data.upsert(item.entry, now);
@@ -55,6 +81,31 @@ impl ImportPreview {
     }
 }
 
+fn with_unusable_code(notes: &Secret, code: &Secret) -> Secret {
+    let line = format!("One-time code from the import: {}", code.expose());
+    if notes.expose().contains(&line) {
+        notes.clone()
+    } else {
+        Secret::new(format!("{}\n\n{line}", notes.expose()).trim_start())
+    }
+}
+
+fn split_websites(text: &str) -> impl Iterator<Item = &str> {
+    let mut starts: Vec<usize> = ["http://", "https://"]
+        .iter()
+        .flat_map(|scheme| text.match_indices(scheme))
+        .map(|(start, _)| start)
+        .filter(|start| text[..*start].ends_with(','))
+        .collect();
+    starts.push(0);
+    starts.sort_unstable();
+    let ends: Vec<usize> = starts.iter().skip(1).copied().chain([text.len()]).collect();
+    starts
+        .into_iter()
+        .zip(ends)
+        .map(|(start, end)| text[start..end].trim_end_matches(',').trim())
+}
+
 #[derive(Default)]
 struct Columns {
     title: Option<usize>,
@@ -62,6 +113,8 @@ struct Columns {
     username: Option<usize>,
     password: Option<usize>,
     notes: Option<usize>,
+    email: Option<usize>,
+    code: Option<usize>,
 }
 
 impl Columns {
@@ -73,7 +126,9 @@ impl Columns {
                 "url" | "website" | "login_uri" => &mut columns.url,
                 "username" | "login_username" => &mut columns.username,
                 "password" | "login_password" => &mut columns.password,
-                "note" | "notes" => &mut columns.notes,
+                "note" | "notes" | "extra" => &mut columns.notes,
+                "email" => &mut columns.email,
+                "totp" | "login_totp" | "otpauth" | "otpurl" | "otp" => &mut columns.code,
                 _ => continue,
             };
             slot.get_or_insert(index);
@@ -101,13 +156,24 @@ pub fn preview_csv(bytes: &[u8], existing: &VaultData, now: u64) -> Result<Impor
             .push((entry.password.clone(), entry.id));
     }
 
+    let mut codes: HashMap<EntryId, OtpConfig> = existing
+        .active()
+        .filter_map(|entry| Some((entry.id, entry.otp.clone()?)))
+        .collect();
+
     let mut preview = ImportPreview::default();
     for record in reader.records() {
         let record = record.map_err(unreadable)?;
         let field = |column: Option<usize>| column.and_then(|i| record.get(i)).unwrap_or("");
-        let (url, username) = (field(columns.url).trim(), field(columns.username).trim());
+        let mut websites = split_websites(field(columns.url).trim());
+        let url = websites.next().unwrap_or("");
+        let username = match field(columns.username).trim() {
+            "" => field(columns.email).trim(),
+            username => username,
+        };
         let password = field(columns.password);
-        if username.is_empty() && password.is_empty() {
+        let code = field(columns.code).trim();
+        if username.is_empty() && password.is_empty() && code.is_empty() {
             preview.empty_rows += 1;
             continue;
         }
@@ -118,8 +184,10 @@ pub fn preview_csv(bytes: &[u8], existing: &VaultData, now: u64) -> Result<Impor
         };
         let mut entry = Entry::new(title, now)?;
         entry.url = url.to_owned();
+        entry.more_urls = websites.map(str::to_owned).collect();
         entry.username = username.to_owned();
         entry.password = Secret::new(password);
+        entry.otp = read_code(code);
         entry.notes = Secret::new(field(columns.notes));
 
         let passwords = known.entry(account_key(&entry)).or_default();
@@ -137,13 +205,27 @@ pub fn preview_csv(bytes: &[u8], existing: &VaultData, now: u64) -> Result<Impor
         if status != ImportStatus::Duplicate {
             passwords.push((entry.password.clone(), entry.id));
         }
+        if let Some(code) = &entry.otp {
+            let kept = codes.entry(same_as.unwrap_or(entry.id));
+            if matches!(kept, std::collections::hash_map::Entry::Vacant(_)) {
+                preview.codes += 1;
+            }
+            kept.or_insert_with(|| code.clone());
+        }
+        let unusable_code = (entry.otp.is_none() && !code.is_empty()).then(|| Secret::new(code));
         preview.items.push(ImportItem {
             entry,
             status,
             same_as,
+            unusable_code,
         });
     }
     Ok(preview)
+}
+
+fn read_code(text: &str) -> Option<OtpConfig> {
+    let mut accounts = otp::parse(text).ok()?.accounts;
+    (accounts.len() == 1).then(|| accounts.remove(0).config)
 }
 
 pub fn preview_csv_file(
@@ -233,7 +315,10 @@ fn belongs_to(account: &OtpAccount, entry: &Entry) -> bool {
     let issuer = compact(&account.issuer);
     issuer.chars().count() >= 3
         && entry.username.to_lowercase() == account.account.to_lowercase()
-        && (compact(&site(&entry.url)).contains(&issuer) || compact(&entry.title).contains(&issuer))
+        && (entry
+            .websites()
+            .any(|url| compact(&site(url)).contains(&issuer))
+            || compact(&entry.title).contains(&issuer))
 }
 
 fn account_key(entry: &Entry) -> (String, String) {
@@ -306,6 +391,79 @@ mod tests {
         );
         assert_eq!(preview.apply(&mut data, None, 2).unwrap(), 2);
         assert_eq!(data.active().count(), 4);
+    }
+
+    #[test]
+    fn codes_come_along_from_other_password_managers() {
+        let secret = "JBSWY3DPEHPK3PXP";
+        let bitwarden = format!(
+            "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\
+            ,,login,Shop,Hi,,0,\"https://shop.de/a,b,https://shop.com\",anna,one,{secret}\n\
+            ,,login,Mail,,,0,https://mail.test,anna,two,\n\
+            ,,login,Steam,Hi,,0,https://steam.test,anna,three,steam://{secret}\n\
+            ,,note,Text,Hello,,0,,,,\n"
+        );
+        let mut data = VaultData::default();
+        let old = "url,username,password\nhttps://shop.de/a,anna,one\n\
+            https://steam.test,anna,three\n";
+        let preview = preview_csv(old.as_bytes(), &data, 1).unwrap();
+        assert_eq!((preview.codes, preview.unusable_codes()), (0, 0));
+        preview.apply(&mut data, None, 1).unwrap();
+
+        let preview = preview_csv(bitwarden.as_bytes(), &data, 2).unwrap();
+        assert_eq!((preview.codes, preview.unusable_codes()), (1, 1));
+        assert_eq!((preview.empty_rows, preview.items.len()), (1, 3));
+        assert_eq!(preview.apply(&mut data, None, 2).unwrap(), 1);
+        let entry = |data: &VaultData, name: &str| data.search(name, false)[0].clone();
+        assert!(entry(&data, "shop.de").otp.is_some());
+        assert_eq!(
+            entry(&data, "steam").notes.expose(),
+            format!("One-time code from the import: steam://{secret}")
+        );
+        let again = preview_csv(bitwarden.as_bytes(), &data, 3).unwrap();
+        assert_eq!(again.codes, 0);
+        let before = data.clone();
+        assert_eq!(again.apply(&mut data, None, 3).unwrap(), 0);
+        assert_eq!(data, before);
+
+        let mut fresh = VaultData::default();
+        preview_csv(bitwarden.as_bytes(), &fresh, 1)
+            .unwrap()
+            .apply(&mut fresh, None, 1)
+            .unwrap();
+        let shop = entry(&fresh, "shop");
+        assert_eq!(shop.url, "https://shop.de/a,b");
+        assert_eq!(shop.more_urls, ["https://shop.com"]);
+        assert!(
+            entry(&fresh, "steam")
+                .notes
+                .expose()
+                .starts_with("Hi\n\nOne-time code")
+        );
+    }
+
+    #[test]
+    fn every_manager_names_its_columns_differently() {
+        let code = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=8";
+        for csv in [
+            format!("Group,Title,Username,Password,URL,Notes,TOTP\nRoot,A,anna,x,a.test,,{code}\n"),
+            format!("Title,Url,Username,Password,OTPAuth,Notes\nA,a.test,anna,x,{code},\n"),
+            format!("url,username,password,totp,extra,name\na.test,anna,x,{code},,A\n"),
+            format!(
+                "type,name,url,email,username,password,note,totp\nlogin,A,a.test,anna,,x,,{code}\n"
+            ),
+        ] {
+            let mut data = VaultData::default();
+            let preview = preview_csv(csv.as_bytes(), &data, 1).unwrap();
+            assert_eq!(preview.codes, 1, "{csv}");
+            preview.apply(&mut data, None, 1).unwrap();
+            let entry = data.search("a.test", false)[0];
+            assert_eq!(
+                (entry.title.as_str(), entry.username.as_str()),
+                ("A", "anna")
+            );
+            assert_eq!(entry.otp.as_ref().unwrap().digits, 8);
+        }
     }
 
     #[test]

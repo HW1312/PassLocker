@@ -1,3 +1,4 @@
+import { connectApp } from "./connection.js";
 import { HOST, VERSION, WEBSITES, readSettings, replaceBrowserQuestion } from "./settings.js";
 
 const FIELDS = "login-fields";
@@ -7,6 +8,10 @@ const SWEEP_PAUSE = 15_000;
 const SILENCED = "silenced";
 const CONNECTABLE = ["locked", "not_running", "not_allowed"];
 const DISCONNECTED = ["not_connected", "turned_off"];
+const LONGEST_WAIT = 2 * 60_000;
+const WAIT_PAUSE = 600;
+const POPUP_TRIES = 8;
+const POPUP_PAUSE = 250;
 
 const script = (id, file) => ({
   id,
@@ -118,6 +123,55 @@ async function offer(tabId) {
   if (await look(tabId)) await chrome.tabs.sendMessage(tabId, { type: "offer" }, { frameId: 0 });
 }
 
+const pause = (time) => new Promise((resolve) => setTimeout(resolve, time));
+let waiting;
+
+async function reopenPopup(tabId, url) {
+  for (let tries = 0; tries < POPUP_TRIES; tries++) {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.active || tab.url !== url) return;
+    try {
+      await chrome.action.openPopup({ windowId: tab.windowId });
+      return;
+    } catch {
+      await pause(POPUP_PAUSE);
+    }
+  }
+}
+
+async function continueLater({ tabId, url }) {
+  const wait = {};
+  waiting = wait;
+  const until = Date.now() + LONGEST_WAIT;
+  const app = connectApp();
+  let hasAsked = false;
+  try {
+    while (waiting === wait && Date.now() < until) {
+      await pause(WAIT_PAUSE);
+      const { status } = await app.ask({ type: "find", url, quiet: true });
+      if (waiting !== wait) return;
+      if (status === "logins") {
+        await reopenPopup(tabId, url);
+        return;
+      }
+      if (!CONNECTABLE.includes(status)) return;
+      if (status === "not_allowed" && !hasAsked) {
+        hasAsked = true;
+        await app.ask({ type: "find", url });
+      }
+    }
+  } finally {
+    app.close();
+  }
+}
+
+const FROM_POPUP = {
+  continue: continueLater,
+  async opened() {
+    waiting = undefined;
+  },
+};
+
 const FROM_WEBSITE = {
   async named({ username }, { tab, url }) {
     await keep(nameKey(tab.id), { url, username });
@@ -174,6 +228,10 @@ const FROM_OFFER = {
 
 chrome.runtime.onMessage.addListener((message, sender, answer) => {
   const isOwnPage = sender.origin === new URL(chrome.runtime.getURL("")).origin;
+  if (isOwnPage && !sender.tab && Object.hasOwn(FROM_POPUP, message.type)) {
+    FROM_POPUP[message.type](message).catch(() => {});
+    return false;
+  }
   const actions = isOwnPage ? FROM_OFFER : FROM_WEBSITE;
   if (!sender.tab || sender.tab.incognito || !Object.hasOwn(actions, message.type)) return false;
   actions[message.type](message, sender).then(answer, () => answer());

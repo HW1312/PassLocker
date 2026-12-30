@@ -1,12 +1,14 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashSet},
     ffi::OsString,
     io,
     os::windows::process::CommandExt,
     path::Path,
     process::{Command, ExitCode, Stdio},
+    rc::Rc,
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -14,6 +16,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Icon, WindowExt,
         button::{Button, ButtonVariant},
+        checkbox::Checkbox,
         notification::Notification,
         switch::Switch,
         v_flex,
@@ -23,7 +26,9 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vault_core::{Entry, EntryId, Novelty, Secret, SubmittedLogin, Website, unix_now};
+use vault_core::{
+    CardPart, Entry, EntryId, Novelty, Secret, SubmittedLogin, VaultData, Website, card, unix_now,
+};
 use windows::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, PROCESS_CREATION_FLAGS};
 
 use crate::{
@@ -33,6 +38,7 @@ use crate::{
     pipe,
     platform::{self, Program},
     tray,
+    typing::Foreground,
     update::Version,
     widgets::{hint, row},
 };
@@ -42,8 +48,10 @@ const STORE: &str =
     "https://chromewebstore.google.com/detail/passlocker/kahpjfnhgneofpgjlnpficcgdgefcncd";
 const HOST: &str = "com.hw1312.passlocker";
 const MANIFEST: &str = "browser-extension.json";
-const NEEDED: Version = Version([1, 1, 0]);
+const NEEDED: Version = Version([1, 2, 0]);
 const WAIT_FOR_IT: &str = "Filling in still works, new features may not. Your browser updates it by itself. If the Chrome Web Store does not have the new version yet, Google is still reviewing it, so just wait a few days.";
+pub const FROM_BROWSER: &str = "--from-browser";
+const RETURN_WITHIN: Duration = Duration::from_secs(180);
 const REPLY_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
@@ -54,6 +62,8 @@ enum Message {
         url: String,
         #[serde(default)]
         quiet: bool,
+        #[serde(default)]
+        cards: bool,
     },
     Fill {
         url: String,
@@ -108,10 +118,17 @@ struct Submitted {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Part {
+enum LoginPart {
     Username,
     Password,
     Code,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Part {
+    Login(LoginPart),
+    Card(CardPart),
 }
 
 impl Submitted {
@@ -127,17 +144,23 @@ impl Submitted {
 impl Part {
     fn label(self) -> &'static str {
         match self {
-            Self::Username => "Username",
-            Self::Password => "Password",
-            Self::Code => "Code",
+            Self::Login(LoginPart::Username) => "Username",
+            Self::Login(LoginPart::Password) => "Password",
+            Self::Login(LoginPart::Code) => "Code",
+            Self::Card(CardPart::CardName) => "Name on the card",
+            Self::Card(CardPart::CardNumber) => "Card number",
+            Self::Card(CardPart::CardMonth | CardPart::CardYear) => "Date",
+            Self::Card(CardPart::CardCode) => "Security code",
         }
     }
 
     fn of(self, entry: &Entry) -> Option<Secret> {
         let value = match self {
-            Self::Username => Secret::new(entry.username.as_str()),
-            Self::Password => entry.password.clone(),
-            Self::Code => entry.otp.as_ref()?.code_at(unix_now()).ok()?,
+            Self::Card(part) => return part.of(entry),
+            Self::Login(_) if entry.is_secret() => return None,
+            Self::Login(LoginPart::Username) => Secret::new(entry.username.as_str()),
+            Self::Login(LoginPart::Password) => entry.password.clone(),
+            Self::Login(LoginPart::Code) => entry.otp.as_ref()?.code_at(unix_now()).ok()?,
         };
         (!value.is_empty()).then_some(value)
     }
@@ -148,20 +171,36 @@ struct Login {
     id: EntryId,
     title: String,
     username: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    detail: String,
     fields: Vec<Part>,
 }
 
 impl Login {
     fn of(entry: &Entry) -> Self {
+        let parts = [LoginPart::Username, LoginPart::Password, LoginPart::Code].map(Part::Login);
+        let parts = parts.into_iter().chain(CardPart::ALL.map(Part::Card));
         Self {
             id: entry.id,
             title: entry.title.clone(),
             username: entry.username.clone(),
-            fields: [Part::Username, Part::Password, Part::Code]
-                .into_iter()
-                .filter(|part| part.of(entry).is_some())
-                .collect(),
+            detail: card::summary(entry),
+            fields: parts.filter(|part| part.of(entry).is_some()).collect(),
         }
+    }
+}
+
+fn offered<'a>(data: &'a VaultData, website: &Website, id: EntryId) -> Option<&'a Entry> {
+    let cards = cards_for(data, website);
+    let mut offered = data.logins_for(website).into_iter().chain(cards);
+    offered.find(|entry| entry.id == id)
+}
+
+fn cards_for<'a>(data: &'a VaultData, website: &Website) -> Vec<&'a Entry> {
+    if website.is_encrypted() {
+        data.cards()
+    } else {
+        Vec::new()
     }
 }
 
@@ -174,14 +213,25 @@ enum Answer {
     TurnedOff,
     NotAllowed,
     NotFound,
-    Logins { logins: Vec<Login> },
-    Filled { values: BTreeMap<Part, Secret> },
+    Logins {
+        logins: Vec<Login>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        cards: Vec<Login>,
+    },
+    Filled {
+        values: BTreeMap<Part, Secret>,
+        copied_code: bool,
+    },
     Copied,
     Known,
-    Unsaved { logins: Vec<Login> },
+    Unsaved {
+        logins: Vec<Login>,
+    },
     Saved,
     NotSaved,
-    Generated { password: Secret },
+    Generated {
+        password: Secret,
+    },
 }
 
 impl Answer {
@@ -204,6 +254,32 @@ pub struct Link {
     asking: bool,
     versions: BTreeMap<String, Option<Version>>,
     warned: bool,
+    pub interrupted: Option<Interrupted>,
+}
+
+pub struct Interrupted {
+    browser: Foreground,
+    hide: bool,
+    since: Instant,
+}
+
+impl Interrupted {
+    pub fn now(hide: bool) -> Option<Self> {
+        Some(Self {
+            browser: Foreground::browser()?,
+            hide,
+            since: Instant::now(),
+        })
+    }
+}
+
+fn is_trusted(data: &VaultData, browser: &Program) -> bool {
+    let path = browser.path.to_string_lossy();
+    let trusted = data.trusted_browsers.iter();
+    trusted
+        .into_iter()
+        .any(|known| known.eq_ignore_ascii_case(&path))
+        && platform::only_admins_can_change(&browser.path)
 }
 
 impl Link {
@@ -252,7 +328,7 @@ fn help(directory: &Path) -> io::Result<()> {
             message => message?,
         };
         let answer = if matches!(serde_json::from_str(message.expose())?, Message::Open) {
-            if !tray::open_running(directory) {
+            if !tray::open_running(directory, true) {
                 start_app()?;
             }
             Answer::Opened.text()
@@ -266,6 +342,7 @@ fn help(directory: &Path) -> io::Result<()> {
 fn start_app() -> io::Result<()> {
     let start = |flags: PROCESS_CREATION_FLAGS| {
         Command::new(std::env::current_exe()?)
+            .arg(FROM_BROWSER)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -370,6 +447,7 @@ impl PassLocker {
         self.link.versions.clear();
         self.commit(window, cx, |vault| {
             vault.data.browser_extension = on;
+            vault.data.trusted_browsers.clear();
             Ok(())
         });
         self.sync_browser_link(window, cx);
@@ -392,25 +470,31 @@ impl PassLocker {
         let Some(main) = self.main() else {
             return Answer::Locked;
         };
-        if !allowed {
+        if !allowed && !is_trusted(&main.vault.data, &question.browser) {
             if !question.message.is_quiet() {
                 self.ask_to_allow(question.browser.clone(), window, cx);
             }
             return Answer::NotAllowed;
         }
-        let find = |url: &str, id: EntryId| {
-            let website = Website::parse(url)?;
-            let logins = main.vault.data.logins_for(&website);
-            logins.into_iter().find(|entry| entry.id == id)
-        };
+        let find = |url: &str, id: EntryId| offered(&main.vault.data, &Website::parse(url)?, id);
         match &question.message {
             Message::Open => Answer::Opened,
-            Message::Find { url, .. } => Answer::Logins {
-                logins: Website::parse(url).map_or_else(Vec::new, |website| {
-                    let logins = main.vault.data.logins_for(&website);
-                    logins.into_iter().map(Login::of).collect()
-                }),
-            },
+            Message::Find { url, cards, .. } => {
+                let data = &main.vault.data;
+                let website = Website::parse(url);
+                let logins = website.as_ref().map(|website| data.logins_for(website));
+                let cards = website
+                    .filter(|_| *cards)
+                    .map(|site| cards_for(data, &site));
+                let list = |entries: Option<Vec<&Entry>>| {
+                    let entries = entries.into_iter().flatten();
+                    entries.map(Login::of).collect()
+                };
+                Answer::Logins {
+                    logins: list(logins),
+                    cards: list(cards),
+                }
+            }
             Message::Fill { url, id, fields } => {
                 let Some(entry) = find(url, *id) else {
                     return Answer::NotFound;
@@ -419,8 +503,13 @@ impl PassLocker {
                     .iter()
                     .filter_map(|part| Some((*part, part.of(entry)?)))
                     .collect();
+                let has = |part| fields.contains(&Part::Login(part));
+                let comes_next = has(LoginPart::Password) && !has(LoginPart::Code);
                 self.note_activity();
-                Answer::Filled { values }
+                Answer::Filled {
+                    values,
+                    copied_code: comes_next && self.copy_next_code(*id),
+                }
             }
             Message::Copy { url, id, field } => {
                 let Some(value) = find(url, *id).and_then(|entry| field.of(entry)) else {
@@ -515,29 +604,72 @@ impl PassLocker {
         }
     }
 
+    pub fn return_to_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let interrupted = self.link.interrupted.take();
+        let Some(interrupted) = interrupted.filter(|then| then.since.elapsed() < RETURN_WITHIN)
+        else {
+            return;
+        };
+        if interrupted.hide && self.has_icon() {
+            platform::hide(&*window);
+        }
+        cx.foreground_executor()
+            .spawn(async move { interrupted.browser.activate() })
+            .detach();
+    }
+
     fn ask_to_allow(&mut self, browser: Program, window: &mut Window, cx: &mut Context<Self>) {
+        let interrupted = Interrupted::now(!platform::is_shown(&*window));
         self.show_window(window, cx);
+        self.link.interrupted = interrupted;
         if std::mem::replace(&mut self.link.asking, true) {
             return;
         }
         let name = browsers::name_of(&browser);
         let path = browser.path.display().to_string();
         let this = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        let can_be_trusted = platform::only_admins_can_change(&browser.path);
+        let always = Rc::new(Cell::new(false));
+        window.open_alert_dialog(cx, move |alert, _, cx| {
             let (allow, close) = (this.clone(), this.clone());
             let browser = browser.clone();
+            let (chosen, checked) = (always.clone(), always.clone());
+            let choice = if can_be_trusted {
+                Checkbox::new("always-allow")
+                    .label(format!("Always allow {name} on this PC"))
+                    .checked(checked.get())
+                    .tab_index(1)
+                    .on_change(move |on, window, _| {
+                        checked.set(*on);
+                        window.refresh();
+                    })
+                    .into_any_element()
+            } else {
+                hint(
+                    format!("{name} cannot be allowed for good, because other programs could replace it in its folder."),
+                    cx,
+                )
+                .into_any_element()
+            };
             alert
                 .confirm()
-                .title(format!("Let {name} fill in and save logins?"))
+                .title(format!("Let {name} use your logins and cards?"))
                 .description(format!(
-                    "Only allow this if you just clicked the PassLocker extension. It applies until {name} or PassLocker is closed. The request comes from {path}"
+                    "Only allow this if you just clicked the PassLocker extension. Unless you always allow it, this applies until {name} or PassLocker is closed. The request comes from {path}"
                 ))
+                .child(choice)
                 .ok_text("Allow")
                 .ok_variant(ButtonVariant::Primary)
                 .cancel_text("Don't allow")
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, window, cx| {
                     allow
-                        .update(cx, |this, _| this.link.allowed.insert(browser.clone()))
+                        .update(cx, |this, cx| {
+                            this.link.allowed.insert(browser.clone());
+                            if chosen.get() {
+                                this.trust(&browser, window, cx);
+                            }
+                            this.return_to_browser(window, cx);
+                        })
                         .ok();
                     true
                 })
@@ -545,6 +677,50 @@ impl PassLocker {
                     close.update(cx, |this, _| this.link.stop_asking()).ok();
                 })
         });
+    }
+
+    fn trust(&mut self, browser: &Program, window: &mut Window, cx: &mut Context<Self>) {
+        let path = browser.path.to_string_lossy().into_owned();
+        self.commit(window, cx, |vault| {
+            let trusted = &mut vault.data.trusted_browsers;
+            trusted.retain(|known| !known.eq_ignore_ascii_case(&path));
+            trusted.push(path);
+            Ok(())
+        });
+    }
+
+    fn stop_trusting(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.link
+            .allowed
+            .retain(|browser| !browser.path.to_string_lossy().eq_ignore_ascii_case(path));
+        self.commit(window, cx, |vault| {
+            vault.data.trusted_browsers.retain(|known| known != path);
+            Ok(())
+        });
+    }
+
+    fn trusted_rows(&self, main: &Main, cx: &mut Context<Self>) -> Vec<Div> {
+        let trusted = main.vault.data.trusted_browsers.iter().enumerate();
+        trusted
+            .map(|(index, path)| {
+                let name = browsers::name_of_file(Path::new(path));
+                let clicked = path.clone();
+                let ask = Button::new(("stop-trusting", index))
+                    .outline()
+                    .label("Ask again")
+                    .accessibility_label(format!("Ask again for {name}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.stop_trusting(&clicked, window, cx)
+                    }));
+                setting(
+                    IconName::ShieldCheck,
+                    format!("{name} is always allowed"),
+                    path.clone(),
+                    Some(ask.into_any_element()),
+                    cx,
+                )
+            })
+            .collect()
     }
 
     fn version_lines(&self, cx: &App) -> Vec<Div> {
@@ -586,7 +762,7 @@ impl PassLocker {
         let allow = setting(
             IconName::Puzzle,
             "Allow the browser extension",
-            "Fills in and saves logins in Chrome, Edge and Brave. It only gets the login you click, and only while PassLocker is unlocked.",
+            "Fills in and saves logins in Chrome, Edge and Brave, and fills in cards. It only gets what you click, and only while PassLocker is unlocked.",
             Some(switch.into_any_element()),
             cx,
         );
@@ -624,10 +800,28 @@ impl PassLocker {
                 cx,
             )
         });
+        let copies = Switch::new("copy-codes")
+            .accessibility_label("Copy one-time codes")
+            .checked(!main.vault.data.leave_codes_uncopied)
+            .on_change(cx.listener(|this, on: &bool, window, cx| {
+                this.commit(window, cx, |vault| {
+                    vault.data.leave_codes_uncopied = !on;
+                    Ok(())
+                });
+            }));
+        let copies = setting(
+            IconName::ClipboardCheck,
+            "Copy one-time codes",
+            "After filling in or typing a password, the code of this login is ready to paste with Ctrl+V.",
+            Some(copies.into_any_element()),
+            cx,
+        );
+        let trusted = self.trusted_rows(main, cx);
         let versions = (!versions.is_empty()).then(|| v_flex().gap_2().children(versions));
         let items: Vec<Div> = std::iter::once(allow)
             .chain(versions)
-            .chain([get])
+            .chain(trusted)
+            .chain([copies, get])
             .chain(never_save)
             .collect();
         section("Browser", None, rows(items, cx), cx)
@@ -636,7 +830,61 @@ impl PassLocker {
 
 #[cfg(test)]
 mod tests {
-    use super::{NEEDED, sent_version};
+    use vault_core::{Entry, EntryKind, Field, FieldKind, VaultData, Website, card};
+
+    use super::{Answer, CardPart, Login, LoginPart, Message, NEEDED, Part, offered, sent_version};
+
+    #[test]
+    fn cards_are_only_offered_on_encrypted_pages() {
+        let mut data = VaultData::default();
+        let mut entry = Entry::new("Bank", 1).unwrap();
+        entry.kind = EntryKind::Card;
+        entry.fields = vec![Field {
+            label: card::NUMBER.into(),
+            kind: FieldKind::Hidden,
+            value: "4111 1111 1111 1234".into(),
+        }];
+        let id = entry.id;
+        data.upsert(entry, 1);
+        let mut key = Entry::new("Key", 1).unwrap();
+        key.kind = EntryKind::ApiKey;
+        key.url = "https://shop.test".into();
+        let key_id = key.id;
+        data.upsert(key, 1);
+        let on = |page: &str, id| offered(&data, &Website::parse(page).unwrap(), id);
+        assert!(on("https://shop.test", id).is_some());
+        assert!(on("http://shop.test", id).is_none());
+        assert!(on("https://shop.test", key_id).is_none());
+    }
+
+    #[test]
+    fn questions_and_answers_keep_their_names() {
+        let asked = r#"{"type":"fill","url":"https://a.test","id":"00112233445566778899aabbccddeeff",
+            "fields":["password","card_number"],"version":"1.2.0"}"#;
+        let Ok(Message::Fill { fields, .. }) = serde_json::from_str(asked) else {
+            panic!("not understood");
+        };
+        let expected = [
+            Part::Login(LoginPart::Password),
+            Part::Card(CardPart::CardNumber),
+        ];
+        assert!(fields == expected);
+        let filled = Answer::Filled {
+            values: fields.into_iter().map(|part| (part, "x".into())).collect(),
+            copied_code: true,
+        };
+        assert_eq!(
+            filled.text().expose(),
+            r#"{"status":"filled","values":{"password":"x","card_number":"x"},"copied_code":true}"#
+        );
+        let entry = Entry::new("Shop", 1).unwrap();
+        let logins = Answer::Logins {
+            logins: vec![Login::of(&entry)],
+            cards: vec![],
+        };
+        let text = logins.text();
+        assert!(!text.expose().contains("cards") && !text.expose().contains("detail"));
+    }
 
     #[test]
     fn the_extension_in_this_folder_is_new_enough() {

@@ -419,7 +419,11 @@ impl Quick {
                 .background_spawn(async move { typing::type_into(target, &parts) })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                let copied = typed.is_ok() && this.app.update(cx, |app, _| app.copy_next_code(id));
                 let outcome = match typed {
+                    Ok(()) if copied => {
+                        Outcome::Done("Typed in".into(), "Press Enter, then Ctrl+V for the code")
+                    }
                     Ok(()) => Outcome::Done("Typed in".into(), "Check it, then press Enter"),
                     Err(problem) => Outcome::Failed(problem.into()),
                 };

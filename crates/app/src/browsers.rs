@@ -97,12 +97,16 @@ pub fn detect() -> Vec<Browser> {
 }
 
 pub fn name_of(program: &Program) -> String {
-    let known = KNOWN.iter().find(|known| program.is_named(known.program));
+    name_of_file(&program.path)
+}
+
+pub fn name_of_file(program: &Path) -> String {
+    let file = program.file_name().unwrap_or_default();
+    let known = KNOWN
+        .iter()
+        .find(|known| file.eq_ignore_ascii_case(known.program));
     known.map_or_else(
-        || {
-            let name = program.path.file_name().unwrap_or_default();
-            name.to_string_lossy().into_owned()
-        },
+        || file.to_string_lossy().into_owned(),
         |known| known.name.to_owned(),
     )
 }

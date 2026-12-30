@@ -7,6 +7,16 @@ globalThis.passlocker = (() => {
   const SIGNUP_PAGE = /sign-?up|regist|create-?account|new-?account|join/i;
   const CURRENT_PASSWORD = /current|old|existing|aktuell|alte/i;
   const FEWEST_DIGIT_BOXES = 4;
+  const CARD = {
+    card_number: ["cc-number", /card.?(number|num)|card.?no\b|cc.?(number|num)|credit.?card$|kartennummer/i],
+    card_name: ["cc-name", /card.?holder|name.?on.?(the.?)?card|card.?name|cc.?name|karteninhaber/i],
+    card_month: ["cc-exp-month", /(exp|valid)\w*.?(month|mm\b|mon\b)|(card|cc).?month|ablaufmonat/i],
+    card_year: ["cc-exp-year", /(exp|valid)\w*.?(year|yy)|(card|cc).?year|ablaufjahr/i],
+    card_expiry: ["cc-exp", /(card|cc).?exp|expir|exp.?date|valid.?(thru|until|to\b)|mm ?[/.-] ?(yy|jj)|ablaufdatum|g(ü|ue)ltig.?bis/i],
+    card_code: ["cc-csc", /cvc|cvv|csc\b|(card|security|verification).?code|pr(ü|ue)f(nummer|ziffer)|sicherheitscode/i],
+  };
+  const OTHER_CARD = /gift|loyal|member|bonus|voucher|insurance|(^|[^a-z])id.?card|geschenk|gutschein|kunden/i;
+  const PAYMENT_FRAME = /js\.stripe|adyen|braintree|checkout\.com|mollie|worldpay|datatrans|saferpay|payment|credit.?card|card.?(number|field)/i;
 
   const seenPasswords = new WeakSet();
   const purposes = (input) => input.autocomplete.toLowerCase().split(/\s+/);
@@ -16,23 +26,63 @@ globalThis.passlocker = (() => {
 
   function allInputs(root) {
     return [...root.querySelectorAll("*")].flatMap((element) => [
-      ...(element instanceof HTMLInputElement ? [element] : []),
+      ...(element instanceof HTMLInputElement || element instanceof HTMLSelectElement ? [element] : []),
       ...(element.shadowRoot ? allInputs(element.shadowRoot) : []),
     ]);
   }
 
-  function isShown(input) {
-    const { width, height } = input.getBoundingClientRect();
+  function isVisible(element) {
+    const { width, height } = element.getBoundingClientRect();
     return (
-      TEXT_TYPES.includes(input.type) &&
-      !purposes(input).some((purpose) => purpose.startsWith("cc-")) &&
-      width > 4 &&
-      height > 4 &&
-      input.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+      width > 4 && height > 4 && element.checkVisibility({ opacityProperty: true, visibilityProperty: true })
     );
   }
 
+  const isShown = (input) =>
+    TEXT_TYPES.includes(input.type) &&
+    !purposes(input).some((purpose) => purpose.startsWith("cc-")) &&
+    isVisible(input);
   const isUsable = (input) => !input.disabled && !input.readOnly && isShown(input);
+
+  function labelled(input, pattern) {
+    const labels = [...(input.labels ?? [])].map((label) => label.textContent.trim());
+    return described(input, pattern) || labels.some((text) => pattern.test(text));
+  }
+
+  function findCard(all) {
+    const usable = all.filter(
+      (input) =>
+        !input.disabled &&
+        !input.readOnly &&
+        (input instanceof HTMLSelectElement || [...TEXT_TYPES, "month"].includes(input.type)) &&
+        isVisible(input),
+    );
+    const pick = (inputs, [purpose, pattern]) =>
+      inputs.find((input) => has(input, purpose)) ??
+      inputs.find((input) => !input.autocomplete.startsWith("cc-") && labelled(input, pattern));
+    const isNumber = (input) => input instanceof HTMLInputElement && !labelled(input, OTHER_CARD);
+    const number = pick(usable.filter(isNumber), CARD.card_number);
+    if (!number) return {};
+    const card = { card_number: number };
+    let others = usable.filter((input) => input !== number && input.form === number.form);
+    for (const [name, wanted] of Object.entries(CARD)) {
+      const input = card[name] ? undefined : pick(others, wanted);
+      if (input) card[name] = input;
+      others = others.filter((other) => other !== input);
+    }
+    return card;
+  }
+
+  function partsOf(card) {
+    const parts = Object.keys(card).flatMap((name) => (name === "card_expiry" ? ["card_month", "card_year"] : [name]));
+    return [...new Set(parts)];
+  }
+
+  function paysInOtherFrame() {
+    return [...document.querySelectorAll("iframe")].some(
+      (frame) => PAYMENT_FRAME.test([frame.src, frame.title, frame.name].join(" ")) && isVisible(frame),
+    );
+  }
 
   function isPassword(input) {
     if (input.type === "password") seenPasswords.add(input);
@@ -94,8 +144,9 @@ globalThis.passlocker = (() => {
     );
   }
 
-  function find() {
-    const inputs = allInputs(document).filter(isUsable);
+  function find(all = allInputs(document)) {
+    const card = Object.values(findCard(all));
+    const inputs = all.filter((input) => isUsable(input) && !card.includes(input));
     const code = findCode(inputs);
     const others = inputs.filter((input) => !code.includes(input));
     const fresh = findNewPasswords(others);
@@ -104,22 +155,31 @@ globalThis.passlocker = (() => {
     return { username: username ? [username] : [], password: password ? [password] : [], code, fresh };
   }
 
-  function loginFields() {
-    const { username, password, code, fresh } = find();
+  function fillableFields() {
+    const all = allInputs(document);
+    const { username, password, code, fresh } = find(all);
+    const { card_number: card } = findCard(all);
     const isLogin =
       password.length > 0 ||
       LOGIN_PAGE.test(location.hostname + location.pathname) ||
       username.some((input) => has(input, "username") || described(input, LOGIN_NAME));
-    return [...new Set([...(isLogin ? username : []), ...password, ...fresh, ...code.slice(0, 1)])];
+    return [...new Set([...(isLogin ? username : []), ...password, ...fresh, ...code.slice(0, 1), ...(card ? [card] : [])])];
   }
 
   function offersFor(input) {
-    const { fresh, ...login } = find();
-    return { isNew: fresh.includes(input), isLogin: Object.values(login).flat().includes(input) };
+    const all = allInputs(document);
+    const { fresh, ...login } = find(all);
+    return {
+      isNew: fresh.includes(input),
+      isLogin: Object.values(login).flat().includes(input),
+      isCard: findCard(all).card_number === input,
+    };
   }
 
   function entered(form) {
-    const all = allInputs(document).filter((input) => input.value !== "");
+    const inputs = allInputs(document);
+    const card = Object.values(findCard(inputs));
+    const all = inputs.filter((input) => input.value !== "" && !card.includes(input));
     const usable = all.filter(isUsable);
     const code = findCode(usable);
     const filled = usable.filter((input) => !code.includes(input) && (!form || input.form === form));
@@ -161,22 +221,57 @@ globalThis.passlocker = (() => {
     flash(input);
   }
 
+  function choose(select, wanted) {
+    const isWanted = (text) => Number.parseInt(text, 10) % 100 === wanted % 100;
+    const options = [...select.options];
+    const option = options.find(({ text }) => isWanted(text)) ?? options.find(({ value }) => isWanted(value));
+    if (!option) return;
+    select.value = option.value;
+    select.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flash(select);
+  }
+
+  function expiryFor({ type, placeholder, maxLength }, month, year) {
+    if (type === "month") return `${year}-${month}`;
+    const isLong = /yyyy|jjjj/i.test(placeholder) || (maxLength === 7 && !/yy|jj/i.test(placeholder));
+    return `${month}${maxLength === 4 ? "" : "/"}${isLong ? year : year.slice(-2)}`;
+  }
+
+  function fillCard(values) {
+    const { card_month: month, card_year: year } = values;
+    for (const [name, input] of Object.entries(findCard(allInputs(document)))) {
+      const value = name === "card_expiry" ? month && year && expiryFor(input, month, year) : values[name];
+      if (!value) continue;
+      const isShortYear = name === "card_year" && (input.maxLength === 2 || /^(yy|jj)$/i.test(input.placeholder));
+      if (input instanceof HTMLSelectElement) choose(input, Number(value));
+      else type(input, isShortYear ? value.slice(-2) : value);
+    }
+  }
+
   return {
-    loginFields,
+    fillableFields,
     offersFor,
     entered,
     asksForPassword,
     isOwnFrame,
     look() {
-      const found = find();
+      const all = allInputs(document);
+      const found = find(all);
+      const logins = Object.keys(found).filter((name) => found[name].length > 0);
       const limits = found.fresh.map((input) => input.maxLength).filter((limit) => limit > 0);
       return {
         origin: location.origin,
         longest: limits.length > 0 ? Math.min(...limits) : undefined,
-        fields: Object.keys(found).filter((name) => found[name].length > 0),
+        fields: [...logins, ...partsOf(findCard(all))],
+        paysInOtherFrame: paysInOtherFrame(),
       };
     },
     fill(values) {
+      if (Object.keys(values).some((name) => name.startsWith("card_"))) {
+        fillCard(values);
+        return;
+      }
       for (const [name, inputs] of Object.entries(find())) {
         const value = values[name];
         if (value === undefined) continue;

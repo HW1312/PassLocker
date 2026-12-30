@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod authenticator_page;
 mod browsers;
+mod check_page;
 mod dial;
 mod drag;
 mod entries;
@@ -24,7 +25,9 @@ mod pipe;
 mod platform;
 mod quick;
 mod removal;
+mod scan;
 mod secrets;
+mod selection;
 mod settings_page;
 mod setup_window;
 mod startup;
@@ -35,7 +38,12 @@ mod update;
 mod updates;
 mod widgets;
 
-use std::{ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use gpui_kit::{
     component::{Theme, TitleBar},
@@ -44,6 +52,7 @@ use gpui_kit::{
 };
 
 use app::{CloseModal, FocusSearch, LockNow, NewEntry, PassLocker};
+use extension::Interrupted;
 use setup_window::{Job, SetupWindow};
 
 const SETUP_NAME: &str = "passlocker-setup";
@@ -53,6 +62,7 @@ struct Launch {
     directory: Option<PathBuf>,
     memory_protected: bool,
     in_background: bool,
+    interrupted: Option<Interrupted>,
 }
 
 impl Global for Launch {}
@@ -109,8 +119,10 @@ pub fn open_app(cx: &mut App) -> Task<Result<()>> {
             )
         });
         let directory = launch.directory.clone();
+        let interrupted = cx.global_mut::<Launch>().interrupted.take();
         cx.new(|cx| {
             let mut app = PassLocker::new(directory, notice, window, cx);
+            app.link.interrupted = interrupted;
             if in_background && !app.has_icon() {
                 app.show_window(window, cx);
             }
@@ -135,12 +147,18 @@ fn main() -> ExitCode {
         in_background: arguments
             .first()
             .is_some_and(|argument| argument == startup::BACKGROUND),
+        interrupted: arguments
+            .first()
+            .filter(|argument| *argument == extension::FROM_BROWSER)
+            .and_then(|_| Interrupted::now(true)),
     };
     let job = setup_job(&arguments);
-    let already_runs = if launch.in_background {
-        tray::is_running
-    } else {
-        tray::open_running
+    let already_runs = |directory: &Path| {
+        if launch.in_background {
+            tray::is_running(directory)
+        } else {
+            tray::open_running(directory, launch.interrupted.is_some())
+        }
     };
     if job.is_none() && launch.directory.as_deref().is_some_and(already_runs) {
         return ExitCode::SUCCESS;

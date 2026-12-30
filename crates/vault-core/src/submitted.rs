@@ -43,7 +43,7 @@ impl VaultData {
         }) {
             return Novelty::Known;
         }
-        let fit = |entry: &Entry| login.website.fit(&entry.url);
+        let fit = |entry: &Entry| login.website.fit_of(entry);
         let changed: Vec<&Entry> = saved
             .into_iter()
             .filter(|entry| !entry.password.is_empty())

@@ -127,6 +127,8 @@ pub struct Entry {
     pub favorite: bool,
     #[serde(default)]
     pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_urls: Vec<String>,
     #[serde(default)]
     pub username: String,
     #[serde(default)]
@@ -161,6 +163,7 @@ impl Entry {
             title: title.into(),
             favorite: false,
             url: String::new(),
+            more_urls: Vec::new(),
             username: String::new(),
             password: Secret::default(),
             old_passwords: Vec::new(),
@@ -179,6 +182,12 @@ impl Entry {
 
     pub fn is_secret(&self) -> bool {
         !self.kind.is_login()
+    }
+
+    pub fn websites(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.url)
+            .chain(&self.more_urls)
+            .filter(|url| !url.is_empty())
     }
 
     pub fn is_code_only(&self) -> bool {
@@ -209,15 +218,12 @@ impl Entry {
     }
 
     fn matches(&self, needle_lowercase: &str) -> bool {
-        [
-            &self.title,
-            &self.url,
-            &self.username,
-            &self.group,
-            &self.environment,
-        ]
-        .iter()
-        .any(|field| field.to_lowercase().contains(needle_lowercase))
+        [&self.title, &self.username, &self.group, &self.environment]
+            .iter()
+            .any(|field| field.to_lowercase().contains(needle_lowercase))
+            || self
+                .websites()
+                .any(|url| url.to_lowercase().contains(needle_lowercase))
             || (self.is_secret() && self.kind.label().to_lowercase().contains(needle_lowercase))
             || self
                 .files
@@ -246,6 +252,10 @@ pub struct VaultData {
     pub check_updates: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_extension: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_browsers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_codes_uncopied: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub never_save: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -336,6 +346,25 @@ impl VaultData {
         to
     }
 
+    pub fn move_to_group(&mut self, ids: &[EntryId], group: &str, now: u64) -> Result<()> {
+        let group = self.known_group(group, |_| true);
+        for id in ids {
+            let entry = self.get_mut(*id)?;
+            if entry.group != group {
+                entry.group.clone_from(&group);
+                entry.updated_at = now;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn move_to_source(&mut self, ids: &[EntryId], source: Option<&Source>) -> Result<()> {
+        for id in ids {
+            self.get_mut(*id)?.sources = source.cloned().into_iter().collect();
+        }
+        Ok(())
+    }
+
     fn known_group(&self, name: &str, counts: impl Fn(&Entry) -> bool) -> String {
         let name = name.trim();
         self.entries
@@ -405,7 +434,7 @@ impl VaultData {
         Ok(())
     }
 
-    fn get_mut(&mut self, id: EntryId) -> Result<&mut Entry> {
+    pub(crate) fn get_mut(&mut self, id: EntryId) -> Result<&mut Entry> {
         self.entries
             .iter_mut()
             .find(|entry| entry.id == id)
@@ -514,6 +543,49 @@ mod tests {
         assert_eq!(data.rename_group("Project 1", "github", 2), "GITHUB");
         assert_eq!(groups(&data), [("GITHUB".to_owned(), 3)]);
         assert_eq!(data.search("loose", false)[0].group, "");
+    }
+
+    #[test]
+    fn several_entries_move_together() {
+        let mut data = VaultData::default();
+        let mut ids = Vec::new();
+        for title in ["One", "Two", "Three"] {
+            let mut entry = Entry::new(title, 1).unwrap();
+            entry.group = if title == "Three" { "Work" } else { "" }.into();
+            ids.push(entry.id);
+            data.upsert(entry, 1);
+        }
+        data.move_to_group(&ids[..2], " work", 5).unwrap();
+        assert_eq!(data.groups(), [("Work".to_owned(), 3)]);
+        data.move_to_group(&ids[1..], "", 6).unwrap();
+        assert_eq!(data.groups(), [("Work".to_owned(), 1)]);
+        assert_eq!(data.get(ids[0]).unwrap().updated_at, 5);
+
+        let source = Source {
+            browser: "Chrome".into(),
+            profile: "Default".into(),
+            name: "Work".into(),
+        };
+        data.move_to_source(&ids, Some(&source)).unwrap();
+        assert_eq!(data.sources(), [(source, 3)]);
+        data.move_to_source(&ids[..1], None).unwrap();
+        assert_eq!(data.sources()[0].1, 2);
+        let unknown = EntryId::generate().unwrap();
+        assert!(data.move_to_source(&[unknown], None).is_err());
+    }
+
+    #[test]
+    fn more_websites_are_saved_and_searched() {
+        let mut data = VaultData::default();
+        let mut entry = Entry::new("Shop", 1).unwrap();
+        assert!(!serde_json::to_string(&entry).unwrap().contains("more_urls"));
+        entry.url = "https://shop.de".into();
+        entry.more_urls = vec!["https://shop.com".into()];
+        assert_eq!(entry.websites().count(), 2);
+        data.upsert(entry, 1);
+        assert_eq!(data.search("shop.com", false).len(), 1);
+        let json = serde_json::to_string(&data).unwrap();
+        assert_eq!(serde_json::from_str::<VaultData>(&json).unwrap(), data);
     }
 
     #[test]

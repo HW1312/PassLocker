@@ -71,6 +71,19 @@ li:hover {
   color: var(--muted);
 }
 
+.note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 6px;
+}
+
+.note svg {
+  flex: none;
+  color: var(--success);
+}
+
 .message {
   padding: 4px 2px;
 }

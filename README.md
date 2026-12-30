@@ -37,12 +37,18 @@ All accounts in the pictures are made up.
 
 ## Features
 
-- Passwords with email/username, website, note, and a trash
+- Passwords with email/username, website, note, and a trash. One login can have
+  several websites, such as amazon.de and amazon.com
+- Password check: shows which passwords are easy to guess or used more than
+  once, completely offline
+- Select several entries to move, favorite, delete or restore them together:
+  with the button next to the search, `Ctrl`+click or `Shift`+click
 - Favorites: pinned entries come first in the list and in the quick search
 - Payment cards, Wi-Fi, ID documents and secure notes
 - Files up to 5 MB, encrypted together with the entry they belong to
 - Authenticator with all one-time codes (TOTP) in one place, from a secret, an
-  `otpauth://` link or a QR image, including exports from Google Authenticator
+  `otpauth://` link or a QR code from the screen, the clipboard or an image,
+  including exports from Google Authenticator
 - Secrets for developers: API keys, tokens, OAuth clients, SSH keys, `.env`
   files, database and server logins, recovery codes, plus your own fields.
   Sort them into groups such as “GitHub” or “Project 1”, and those into
@@ -51,15 +57,19 @@ All accounts in the pictures are made up.
   and press Enter to copy the password. `Ctrl+Shift+Enter` types username and
   password into the program you came from, without the clipboard. You can change
   the shortcut or turn it off
+- If a login has a one-time code, it is copied after the password was filled or
+  typed in, so that `Ctrl+V` is enough. You can turn this off
 - Generator for passwords and passphrases
 - The last 10 passwords of an entry stay available after you change it
 - Import from Chrome, Edge and Brave: PassLocker lists all browser profiles,
   opens the one you pick and imports the export as soon as it is saved.
   Duplicates are detected, and entries are grouped by profile
+- Import from CSV files of other password managers such as Bitwarden and
+  KeePassXC, one-time codes included
 - Website icons without a download: they come from the local icon stores of
   Chrome, Edge and Brave
-- Browser extension for Chrome, Edge and Brave that fills in logins and one-time
-  codes, suggests strong passwords and offers to save new logins, see below
+- Browser extension for Chrome, Edge and Brave that fills in logins, one-time
+  codes and payment cards, suggests strong passwords and offers to save new logins, see below
 - Recovery key and the last 10 backups, all encrypted
 - Stays next to the clock when you close the window. Right-click the icon to
   lock or quit. If you like, it starts there together with Windows
@@ -98,8 +108,9 @@ extension" in the settings of the app.
   <img src="docs/images/extension.png" alt="Choosing an account right in the login field of a website" width="620">
 </p>
 
-It fills in logins on the page you are on: click its icon or press
-`Ctrl+Shift+L`, then pick a login.
+It fills in logins and payment cards on the page you are on: click its icon or
+press `Ctrl+Shift+L`, then pick a login or a card. If PassLocker is locked,
+unlock it and the list comes back by itself.
 
 - It cannot see your websites in general, only the page on which you click it.
 - If you turn on "Show in login fields" in its popup, a small button appears
@@ -114,8 +125,12 @@ It fills in logins on the page you are on: click its icon or press
 - It stores no logins on the drive. It asks the running app, which has to be unlocked.
 - The app decides which logins belong to a website: only those of the same
   domain, and on unencrypted `http://` pages only logins saved for them.
+- Cards are only offered on encrypted pages with a field for the card number.
+  Many shops ask for the card in a protected frame of a payment service. Nothing
+  can be filled in there, but you can copy the number and the security code.
 - The first time after a browser start, PassLocker asks whether this browser may
-  fill in logins.
+  fill in logins. You can allow it for good, if it is installed in a folder only
+  admins can change.
 
 What it does with data is described in the [privacy policy](docs/PRIVACY.md).
 The code is in [extension](extension). To try out changes, remove the version from
@@ -177,9 +192,11 @@ UI tests. Never enable it in a build you actually use.
 - **Targeted malware on your PC.** It can record the master password while you
   type it, read the clipboard or show you a fake window. With admin rights it
   can also get at the memory. While the browser extension is allowed, it could
-  pose as your browser or take over the browser itself and ask for logins.
+  pose as your browser or take over the browser itself and ask for logins and
+  cards. If you always allow a browser, PassLocker does not ask you about it
+  again, so you would not notice either.
 - **Traces in memory.** Keys and secrets are wiped, but text in input fields and
-  on the screen is not reliably removed.
+  on the screen is not reliably removed. The same goes for the password check.
 - **Older copies.** Putting back an old vault file is not detected. Old backups
   can still be opened with the password used at the time.
 - **Losing both the master password and the recovery key.** Your data is gone

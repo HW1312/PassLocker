@@ -10,7 +10,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use vault_core::{EntryKind, Field, FieldKind, Secret};
+use vault_core::{EntryKind, Field, FieldKind, Secret, card};
 
 use crate::{
     app::PassLocker,
@@ -59,10 +59,10 @@ fn template(kind: EntryKind) -> &'static [(&'static str, FieldKind)] {
     match kind {
         EntryKind::Login => &[],
         EntryKind::Card => &[
-            ("Name on the card", Text),
-            ("Card number", Hidden),
-            ("Expires", Text),
-            ("Security code", Hidden),
+            (card::NAME, Text),
+            (card::NUMBER, Hidden),
+            (card::EXPIRES, Text),
+            (card::CODE, Hidden),
             ("PIN", Hidden),
         ],
         EntryKind::Wifi => &[("Network", Text), ("Password", Hidden)],

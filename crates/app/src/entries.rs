@@ -28,7 +28,9 @@ use crate::{
     files::size_label,
     groups::{GridRow, Place, title_row},
     removal::{ClosingRow, RemovalNow},
+    scan,
     secrets::{FieldEditor, edit_fields, kind_tile, line_count, read_fields},
+    selection,
     widgets::{
         card, choice, empty_state, heading, hint, labeled, letter_tile, read_secret, row,
         text_input,
@@ -116,6 +118,7 @@ pub struct Editor {
     pub group: Entity<InputState>,
     pub environment: Entity<InputState>,
     url: Entity<InputState>,
+    more_urls: Vec<Entity<InputState>>,
     username: Entity<InputState>,
     password: Entity<InputState>,
     otp_text: Entity<InputState>,
@@ -157,6 +160,11 @@ impl Editor {
             group: text_input("e.g. Family or Project 1", &entry.group, window, cx),
             environment: text_input("e.g. Production", &entry.environment, window, cx),
             url: text_input("https://…", &entry.url, window, cx),
+            more_urls: entry
+                .more_urls
+                .iter()
+                .map(|url| text_input("https://…", url, window, cx))
+                .collect(),
             username: text_input("name@example.com", &entry.username, window, cx),
             password: masked("", &entry.password, window, cx),
             otp_text: masked("Secret or otpauth:// link", &Secret::default(), window, cx),
@@ -207,7 +215,12 @@ impl Editor {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
         let mut entry = self.original.clone();
         entry.title = text(&self.title);
-        entry.url = text(&self.url);
+        let mut websites = std::iter::once(&self.url)
+            .chain(&self.more_urls)
+            .map(text)
+            .filter(|url| !url.is_empty());
+        entry.url = websites.next().unwrap_or_default();
+        entry.more_urls = websites.collect();
         entry.group = text(&self.group);
         entry.environment = text(&self.environment);
         entry.username = text(&self.username);
@@ -240,7 +253,7 @@ impl Editor {
             }
         }
         if self.for_code && entry.otp.is_none() {
-            return Err("Enter a secret or choose a QR image.".into());
+            return Err("Enter a secret or read a QR code.".into());
         }
         if entry.is_secret() && entry.fields.is_empty() && entry.files.is_empty() {
             return Err("Fill in at least one of the fields.".into());
@@ -428,6 +441,15 @@ impl PassLocker {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(main) = self.main()
+            && main.editor.is_none()
+            && main.selected.is_none()
+            && !main.settings.is_open()
+            && main.selection.take().is_some()
+        {
+            cx.notify();
+            return;
+        }
         self.leave_editor(window, cx, |this, window, cx| {
             this.close_settings_dialog(window, cx);
             if let Some(main) = this.main() {
@@ -567,21 +589,7 @@ impl PassLocker {
                 .await;
             this.update_in(cx, |this, window, cx| {
                 match read {
-                    Ok(account) => {
-                        if let Some(editor) = this.main().and_then(|main| main.editor.as_mut()) {
-                            editor.otp = Some(account.config);
-                            for (input, value) in [
-                                (&editor.title, account.issuer),
-                                (&editor.username, account.account),
-                            ] {
-                                input.update(cx, |input, cx| {
-                                    if input.value().is_empty() {
-                                        input.set_value(value, window, cx);
-                                    }
-                                });
-                            }
-                        }
-                    }
+                    Ok(account) => this.set_editor_code(account, window, cx),
                     Err(message) => window.push_notification(Notification::error(message), cx),
                 }
                 cx.notify();
@@ -589,6 +597,51 @@ impl PassLocker {
             .ok();
         })
         .detach();
+    }
+
+    fn add_scanned_code(
+        &mut self,
+        found: scan::Found,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account = found.and_then(|found| {
+            single_otp(Ok(otp::OtpImport {
+                accounts: found
+                    .into_iter()
+                    .flat_map(|import| import.accounts)
+                    .collect(),
+                unsupported: 0,
+                part: None,
+            }))
+        });
+        match account {
+            Ok(account) => self.set_editor_code(account, window, cx),
+            Err(message) => window.push_notification(Notification::error(message), cx),
+        }
+        cx.notify();
+    }
+
+    fn set_editor_code(
+        &mut self,
+        account: OtpAccount,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.main().and_then(|main| main.editor.as_mut()) else {
+            return;
+        };
+        editor.otp = Some(account.config);
+        for (input, value) in [
+            (&editor.title, account.issuer),
+            (&editor.username, account.account),
+        ] {
+            input.update(cx, |input, cx| {
+                if input.value().is_empty() {
+                    input.set_value(value, window, cx);
+                }
+            });
+        }
     }
 
     fn toggle_favorite(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
@@ -756,6 +809,7 @@ impl PassLocker {
                         .cleanable(true),
                 ),
             )
+            .child(self.select_button(main, cx))
             .when(!in_trash, |header| {
                 header.child(
                     Button::new("new-entry")
@@ -829,6 +883,7 @@ impl PassLocker {
         v_flex()
             .size_full()
             .child(header)
+            .children(self.selection_bar(main, cx))
             .child(div().flex_1().min_h_0().w_full().child(if nothing_found {
                 hint("Nothing found.", cx)
                     .px(PAGE_PADDING)
@@ -982,6 +1037,14 @@ impl PassLocker {
         } else {
             site(&entry.url)
         };
+        let chosen = main
+            .selection
+            .as_ref()
+            .map(|selection| selection.contains(id));
+        let corner = match chosen {
+            Some(chosen) => selection::mark(chosen, cx).into_any_element(),
+            None => delete.into_any_element(),
+        };
         v_flex()
             .id(SharedString::from(format!("entry-{key}")))
             .role(Role::Button)
@@ -997,7 +1060,11 @@ impl PassLocker {
             .gap_1()
             .rounded_lg()
             .border_1()
-            .border_color(theme.border)
+            .border_color(if chosen == Some(true) {
+                theme.primary
+            } else {
+                theme.border
+            })
             .bg(theme.group_box)
             .cursor_pointer()
             .hover(|style| style.border_color(theme.primary).bg(theme.list_hover))
@@ -1018,11 +1085,11 @@ impl PassLocker {
                                 names.child(hint(subtitle, cx).text_xs().w_full().truncate())
                             }),
                     )
-                    .child(delete),
+                    .child(corner),
             )
             .child(first)
             .child(second)
-            .on_click(cx.listener(move |this, _, _, cx| this.open_entry(id, cx)))
+            .on_click(cx.listener(move |this, event, _, cx| this.click_entry(id, event, cx)))
     }
 
     fn toggle_revealed(&mut self, id: EntryId, field: usize, cx: &mut Context<Self>) {
@@ -1439,13 +1506,13 @@ impl PassLocker {
                 ],
             ));
         }
-        if !entry.url.is_empty() {
-            let target = web_link(&entry.url);
+        for (index, url) in entry.websites().enumerate() {
+            let target = web_link(url);
             fields = fields.child(field(
                 "Website".into(),
-                text(&entry.url),
+                text(url),
                 vec![
-                    Button::new("open-url")
+                    Button::new(("open-url", index))
                         .ghost()
                         .icon(IconName::ExternalLink)
                         .accessibility_label("Open website")
@@ -1511,14 +1578,7 @@ impl PassLocker {
         fields
     }
 
-    fn profile_choice(
-        &self,
-        editor: &Editor,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let Screen::Main(main) = &self.screen else {
-            return None;
-        };
+    pub fn known_profiles(&self, main: &Main, chosen: &[Source]) -> Vec<Source> {
         let mut profiles: Vec<Source> = Vec::new();
         let used = main
             .vault
@@ -1530,11 +1590,23 @@ impl PassLocker {
             .browsers
             .iter()
             .flat_map(|browser| browser.profiles.clone());
-        for profile in used.chain(editor.sources.clone()).chain(installed) {
+        for profile in used.chain(chosen.iter().cloned()).chain(installed) {
             if !profiles.iter().any(|known| known.is_same_profile(&profile)) {
                 profiles.push(profile);
             }
         }
+        profiles
+    }
+
+    fn profile_choice(
+        &self,
+        editor: &Editor,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let Screen::Main(main) = &self.screen else {
+            return None;
+        };
+        let profiles = self.known_profiles(main, &editor.sources);
         if profiles.is_empty() {
             return None;
         }
@@ -1590,6 +1662,64 @@ impl PassLocker {
         )
     }
 
+    fn website_inputs(&self, editor: &Editor, is_secret: bool, cx: &mut Context<Self>) -> Div {
+        let more = editor.more_urls.iter().enumerate().map(|(index, input)| {
+            row()
+                .w_full()
+                .child(
+                    div().flex_1().child(
+                        Input::new(input)
+                            .id(("edit-more-url", index))
+                            .aria_label("Another website"),
+                    ),
+                )
+                .child(
+                    Button::new(("remove-url", index))
+                        .ghost()
+                        .icon(IconName::Trash)
+                        .accessibility_label("Remove website")
+                        .tooltip("Remove website")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(editor) = this.main().and_then(|main| main.editor.as_mut())
+                                && index < editor.more_urls.len()
+                            {
+                                editor.more_urls.remove(index);
+                                cx.notify();
+                            }
+                        })),
+                )
+        });
+        let more: Vec<Div> = more.collect();
+        let add = Button::new("add-url")
+            .ghost()
+            .small()
+            .icon(IconName::Plus)
+            .label("Another website")
+            .tooltip("For a login that works on several websites")
+            .on_click(cx.listener(|this, _, window, cx| {
+                let input = text_input("https://…", "", window, cx);
+                input.update(cx, |input, cx| input.focus(window, cx));
+                if let Some(editor) = this.main().and_then(|main| main.editor.as_mut()) {
+                    editor.more_urls.push(input);
+                    cx.notify();
+                }
+            }));
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(labeled(
+                if is_secret {
+                    "Website (optional)"
+                } else {
+                    "Website"
+                },
+                Input::new(&editor.url).id("edit-url"),
+                cx,
+            ))
+            .children(more)
+            .when(!is_secret, |inputs| inputs.child(row().child(add)))
+    }
+
     fn editor(&self, main: &Main, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
         let otp = if editor.otp.is_some() {
             row()
@@ -1613,24 +1743,31 @@ impl PassLocker {
                         })),
                 )
         } else {
-            row()
+            v_flex()
                 .w_full()
-                .items_end()
+                .gap_2()
+                .child(labeled(
+                    "One-time code (OTP)",
+                    Input::new(&editor.otp_text).id("edit-otp").mask_toggle(),
+                    cx,
+                ))
                 .child(
-                    labeled(
-                        "One-time code (OTP)",
-                        Input::new(&editor.otp_text).id("edit-otp").mask_toggle(),
-                        cx,
-                    )
-                    .flex_1(),
-                )
-                .child(
-                    Button::new("otp-qr")
-                        .outline()
-                        .icon(IconName::QrCode)
-                        .label("QR image …")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.pick_editor_qr(window, cx)),
+                    row()
+                        .flex_wrap()
+                        .child(hint("QR code:", cx))
+                        .children(
+                            Self::scan_buttons(Self::add_scanned_code, cx)
+                                .map(|button| button.small()),
+                        )
+                        .child(
+                            Button::new("otp-qr")
+                                .outline()
+                                .small()
+                                .icon(IconName::QrCode)
+                                .label("Image …")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_editor_qr(window, cx)
+                                })),
                         ),
                 )
         };
@@ -1688,15 +1825,7 @@ impl PassLocker {
                 form.child(self.place_inputs(main, editor, cx))
             })
             .when(with_website, |form| {
-                form.child(labeled(
-                    if is_secret {
-                        "Website (optional)"
-                    } else {
-                        "Website"
-                    },
-                    Input::new(&editor.url).id("edit-url"),
-                    cx,
-                ))
+                form.child(self.website_inputs(editor, is_secret, cx))
             })
             .when(is_secret, |form| form.child(self.field_inputs(editor, cx)))
             .when(!is_secret, |form| {

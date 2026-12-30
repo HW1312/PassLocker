@@ -1,11 +1,19 @@
-import { HOST, SAVING, VERSION, WEBSITES, readSettings, replaceBrowserQuestion } from "./settings.js";
+import { connectApp } from "./connection.js";
+import { SAVING, WEBSITES, readSettings, replaceBrowserQuestion } from "./settings.js";
 import { markShown, staysVisible, watchVisibility } from "./visible.js";
 
 const DOWNLOAD = "https://github.com/HW1312/PassLocker/releases/latest";
 const PRIVACY = "https://github.com/HW1312/PassLocker/blob/main/docs/PRIVACY.md";
 const AGREED = "agreed";
-const FIELDS = { username: "username", password: "password", code: "one-time code" };
+const FIELDS = {
+  username: "username",
+  password: "password",
+  code: "one-time code",
+  card_number: "card number",
+  card_code: "security code",
+};
 const FADE_OUT = 150;
+const SHOW_NOTE_FOR = 1600;
 
 const atField = window !== window.top;
 const content = document.getElementById("content");
@@ -16,7 +24,7 @@ const SWITCHES = [
     setting: "showInFields",
     needs: WEBSITES,
     title: "Show PassLocker in login fields?",
-    text: "A small PassLocker button appears in login fields. Click it and pick an account to fill it in, or get a strong password for a new account.\n\nFor this, the extension needs access to all websites. It only looks for login fields, on your PC. The address of a page goes to the PassLocker app only when you click the button.",
+    text: "A small PassLocker button appears in the fields for logins and card numbers. Click it and pick an account or a card to fill it in, or get a strong password for a new account.\n\nFor this, the extension needs access to all websites. It only looks for these fields, on your PC. The address of a page goes to the PassLocker app only when you click the button.",
   },
   {
     input: document.getElementById("offer-to-save"),
@@ -29,31 +37,13 @@ const SWITCHES = [
 const copyOf = (id) => document.getElementById(id).content.cloneNode(true);
 
 document.documentElement.classList.toggle("at-field", atField);
-const unanswered = [];
+const app = connectApp();
+const { ask } = app;
 let tab;
 let page;
-let port;
-let opened = { isNew: false, isLogin: true };
+let opened = { isNew: false, isLogin: true, isCard: false };
 let refreshOnReturn = false;
 let clearing;
-
-function connect() {
-  port = chrome.runtime.connectNative(HOST);
-  port.onMessage.addListener((reply) => unanswered.shift()?.resolve(reply));
-  port.onDisconnect.addListener(() => {
-    const error = new Error(chrome.runtime.lastError?.message ?? "The native messaging host is gone.");
-    port = undefined;
-    unanswered.splice(0).forEach(({ reject }) => reject(error));
-  });
-}
-
-function ask(message) {
-  if (!port) connect();
-  return new Promise((resolve, reject) => {
-    unanswered.push({ resolve, reject });
-    port.postMessage({ ...message, version: VERSION });
-  });
-}
 
 function tellPage(message) {
   page?.postMessage(message);
@@ -108,9 +98,18 @@ function close() {
   }
 }
 
+function continueLater() {
+  if (!atField) chrome.runtime.sendMessage({ type: "continue", tabId: tab.id, url: tab.url }).catch(() => {});
+}
+
 async function openApp() {
   await ask({ type: "open" });
   if (!atField) close();
+}
+
+async function unlock() {
+  continueLater();
+  await openApp();
 }
 
 function showActionAtField(label, action) {
@@ -141,13 +140,13 @@ function showProblem(status) {
   }
   const problems = {
     not_running: () =>
-      message("PassLocker is not running", "Open it and unlock it, then click this icon again.", button("Open PassLocker", openApp)),
+      message("PassLocker is not running", "Open it and unlock it, then this list comes back.", button("Open PassLocker", unlock)),
     locked: () =>
-      message("PassLocker is locked", "Unlock it, then click this icon again.", button("Unlock", openApp)),
+      message("PassLocker is locked", "Unlock it, then this list comes back.", button("Unlock", unlock)),
     not_allowed: () =>
       message(
         "Confirm in PassLocker",
-        "PassLocker asks whether this browser may fill in logins. Click “Allow” there, then click this icon again.",
+        "PassLocker asks whether this browser may fill in logins. Click “Allow” there, then this list comes back.",
         button("Show PassLocker", openApp),
       ),
     not_found: () =>
@@ -159,6 +158,7 @@ function showProblem(status) {
       "This extension needs the free PassLocker app for Windows.\nAlready installed? Update it and turn on “Allow the browser extension” in its settings.",
       link("Get PassLocker", DOWNLOAD),
     );
+  if (status === "not_allowed") continueLater();
   show((problems[status] ?? notConnected)());
 }
 
@@ -171,8 +171,8 @@ async function findFields() {
   });
   const origin = new URL(tab.url).origin;
   return frames
-    .filter(({ result }) => result?.origin === origin && result.fields.length > 0)
-    .map(({ documentId, result }) => ({ documentId, fields: result.fields, longest: result.longest }));
+    .filter(({ result }) => result?.origin === origin)
+    .map(({ documentId, result }) => ({ documentId, ...result }));
 }
 
 function pickFrame(frames, login) {
@@ -194,22 +194,28 @@ async function fill(login, showAgain) {
     showProblem(reply.status);
     return;
   }
-  await fillFrame(frame, reply.values);
+  await fillFrame(frame, reply.values, reply.copied_code);
 }
 
-async function fillFrame(frame, values) {
+async function fillFrame(frame, values, hasCopiedCode = false) {
   await chrome.scripting.executeScript({
     target: { tabId: tab.id, documentIds: [frame.documentId] },
     func: (values) => globalThis.passlocker.fill(values),
     args: [values],
   });
+  if (hasCopiedCode) {
+    const note = copyOf("note");
+    note.querySelector("span").textContent = "One-time code copied. Paste it with Ctrl+V.";
+    show(note);
+    await new Promise((resolve) => setTimeout(resolve, SHOW_NOTE_FOR));
+  }
   close();
 }
 
-const findNewFields = async () => (await findFields()).find(({ fields }) => fields.includes("fresh"));
+const findNewFields = (frames) => frames.find(({ fields }) => fields.includes("fresh"));
 
 async function fillNewPassword() {
-  const frame = await findNewFields();
+  const frame = findNewFields(await findFields());
   if (!frame) {
     close();
     return;
@@ -245,14 +251,19 @@ function newPasswordRow() {
   return row;
 }
 
-function loginRow(login, showAgain, { copyable, detailed }) {
+function loginRow(login, showAgain, { copyable, detailed, onlyCopies = false }) {
   const row = copyOf("login");
   row.querySelector(".name").textContent = login.username || login.title;
-  if (login.username && detailed) {
+  if (login.detail) {
+    row.querySelector(".detail").textContent = login.detail;
+  } else if (login.username && detailed) {
     row.querySelector(".detail").textContent = login.title;
   }
-  onClick(row.querySelector(".fill"), () => fill(login, showAgain));
-  const copies = (copyable ? login.fields : []).map((field) => {
+  onClick(row.querySelector(".fill"), () =>
+    onlyCopies ? copy(login, "card_number", showAgain) : fill(login, showAgain),
+  );
+  const copyableFields = copyable ? login.fields.filter((field) => field in FIELDS) : [];
+  const copies = copyableFields.map((field) => {
     const element = document.createElement("button");
     element.type = "button";
     element.className = "copy";
@@ -271,22 +282,32 @@ function needsDetail(login, logins) {
   return login.title.toLowerCase() !== new URL(tab.url).hostname.replace(/^www\./, "");
 }
 
-function showLogins(logins, isNew) {
+function showLogins(logins, cards, { isNew, paysInOtherFrame }) {
   const showWith = (...above) => {
     const list = document.createElement("ul");
     const copyable = above.length > 0;
     list.append(
       ...(isNew ? [newPasswordRow()] : []),
       ...logins.map((login) => loginRow(login, showWith, { copyable, detailed: needsDetail(login, logins) })),
+      ...cards.map((card) => loginRow(card, showWith, { copyable, onlyCopies: paysInOtherFrame })),
     );
     show(...above, list);
   };
-  showWith();
+  if (cards.length > 0 && paysInOtherFrame) {
+    showWith(
+      message(
+        "Copy your card here",
+        "This shop asks for the card in a protected frame of its payment service. PassLocker cannot fill that in.",
+      ),
+    );
+  } else {
+    showWith();
+  }
 }
 
 function showNoLogins(url) {
   if (atField) {
-    showActionAtField("No login saved. Open PassLocker", openApp);
+    showActionAtField(`No ${opened.isCard ? "card" : "login"} saved. Open PassLocker`, openApp);
     return;
   }
   const text =
@@ -298,7 +319,7 @@ function showNoLogins(url) {
 
 function agree() {
   const text =
-    "When you click the icon, the extension reads the address of the page you are on and looks for its login fields. It passes the address to the PassLocker app on this PC and fills in the login you pick.\n\nThe extension sends nothing over the internet and stores no logins.";
+    "When you click the icon, the extension reads the address of the page you are on and looks for its fields for logins and payment cards. It passes the address to the PassLocker app on this PC and fills in the login or card you pick.\n\nThe extension sends nothing over the internet and stores no logins or cards.";
   return new Promise((resolve) => {
     const privacy = link("Privacy policy", PRIVACY, "privacy");
     show(message("What this extension does", text, privacy, button("Agree and continue", resolve)));
@@ -346,6 +367,7 @@ async function start({ quiet = false } = {}) {
     const settings = await readSettings();
     for (const { input, setting } of SWITCHES) input.checked = settings[setting];
     footer.hidden = false;
+    chrome.runtime.sendMessage({ type: "opened" }).catch(() => {});
   }
   tab = await findTab();
   const url = URL.canParse(tab?.url) ? new URL(tab.url) : undefined;
@@ -354,15 +376,19 @@ async function start({ quiet = false } = {}) {
     return;
   }
   document.getElementById("site").textContent = url.host;
-  const reply = await ask({ type: "find", url: tab.url, quiet });
+  const frames = atField ? [] : await findFields().catch(() => []);
+  const isCard = atField ? opened.isCard : frames.some(({ fields }) => fields.includes("card_number"));
+  const paysInOtherFrame = !isCard && frames.some((frame) => frame.paysInOtherFrame);
+  const reply = await ask({ type: "find", url: tab.url, quiet, cards: isCard || paysInOtherFrame });
   if (reply.status !== "logins") {
     showProblem(reply.status);
     return;
   }
-  const isNew = atField ? opened.isNew : (await findNewFields().catch(() => undefined)) !== undefined;
+  const isNew = atField ? opened.isNew : findNewFields(frames) !== undefined;
   const logins = opened.isLogin ? reply.logins : [];
-  if (logins.length > 0 || isNew) {
-    showLogins(logins, isNew);
+  const cards = reply.cards ?? [];
+  if (logins.length > 0 || cards.length > 0 || isNew) {
+    showLogins(logins, cards, { isNew, paysInOtherFrame });
   } else {
     showNoLogins(url);
   }
@@ -389,7 +415,7 @@ for (const option of SWITCHES) {
 function onPageMessage(message) {
   if (message.type === "open") {
     clearTimeout(clearing);
-    opened = { isNew: message.isNew, isLogin: message.isLogin };
+    opened = { isNew: message.isNew, isLogin: message.isLogin, isCard: message.isCard };
     content.replaceChildren(copyOf("waiting"));
     attempt(start);
   } else if (message.type === "closed") {
@@ -427,5 +453,5 @@ if (atField) {
   });
 }
 
-if (atField || localStorage.getItem(AGREED)) connect();
+if (atField || localStorage.getItem(AGREED)) app.open();
 attempt(atField ? prepare : start);

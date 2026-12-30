@@ -263,7 +263,7 @@
       return;
     }
     const wanted = globalThis.passlocker
-      .loginFields()
+      .fillableFields()
       .filter((input) => input.getBoundingClientRect().width >= NARROWEST_FIELD);
     for (const [input, icon] of icons) {
       if (!wanted.includes(input)) {

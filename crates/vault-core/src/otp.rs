@@ -160,9 +160,23 @@ pub fn parse_qr_image(bytes: &[u8]) -> Result<Vec<OtpImport>> {
         .decode()
         .map_err(|_| Error::Otp("This is not a JPG, PNG, WebP or BMP image."))?
         .to_luma8();
-    let contents = read_qr_codes(&picture);
+    read_accounts(&picture)?.ok_or(Error::Otp("There is no readable QR code in the image."))
+}
+
+/// Finds nothing if the brightness values do not fill a picture of this size.
+pub fn parse_qr_pixels(
+    width: u32,
+    height: u32,
+    brightness: Vec<u8>,
+) -> Result<Option<Vec<OtpImport>>> {
+    GrayImage::from_raw(width, height, brightness)
+        .map_or(Ok(None), |picture| read_accounts(&picture))
+}
+
+fn read_accounts(picture: &GrayImage) -> Result<Option<Vec<OtpImport>>> {
+    let contents = read_qr_codes(picture);
     if contents.is_empty() {
-        return Err(Error::Otp("There is no readable QR code in the image."));
+        return Ok(None);
     }
     let imports: Vec<_> = contents
         .iter()
@@ -172,7 +186,7 @@ pub fn parse_qr_image(bytes: &[u8]) -> Result<Vec<OtpImport>> {
     if imports.is_empty() {
         return Err(Error::Otp("The QR code does not contain an OTP account."));
     }
-    Ok(imports)
+    Ok(Some(imports))
 }
 
 fn read_qr_codes(picture: &GrayImage) -> Vec<Zeroizing<String>> {
@@ -561,6 +575,27 @@ mod tests {
         );
         assert!(parse_qr_image(&picture("https://example.com")).is_err());
         assert!(parse_qr_image(b"not an image").is_err());
+    }
+
+    #[test]
+    fn finds_a_small_code_on_a_large_busy_screen() {
+        let link = "otpauth://totp/GitHub:anna?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
+        let mut screen = image::GrayImage::from_fn(3840, 2160, |x, y| {
+            let is_text =
+                y % 24 < 14 && x % 900 < 780 && (((x / 3) * 7919) ^ ((y / 3) * 104_729)) % 5 < 2;
+            image::Luma([if is_text { 40 } else { 245 }])
+        });
+        let busy = screen.clone();
+        let code = qrcode::QrCode::new(link).unwrap();
+        let code = code
+            .render::<image::Luma<u8>>()
+            .module_dimensions(4, 4)
+            .build();
+        image::imageops::overlay(&mut screen, &code, 2100, 900);
+        let read = |picture: image::GrayImage| parse_qr_pixels(3840, 2160, picture.into_raw());
+        assert_eq!(read(screen).unwrap(), Some(vec![parse(link).unwrap()]));
+        assert_eq!(read(busy).unwrap(), None);
+        assert_eq!(parse_qr_pixels(10, 10, vec![0; 5]).unwrap(), None);
     }
 
     #[test]

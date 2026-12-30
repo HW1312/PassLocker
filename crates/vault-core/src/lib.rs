@@ -1,4 +1,6 @@
 pub mod attachment;
+pub mod card;
+pub mod check;
 pub mod error;
 pub mod format;
 pub mod generator;
@@ -13,6 +15,8 @@ pub mod vault;
 pub mod website;
 
 pub use attachment::Attachment;
+pub use card::CardPart;
+pub use check::PasswordCheck;
 pub use error::{Error, Result};
 pub use format::KdfParams;
 pub use model::{Entry, EntryId, EntryKind, Field, FieldKind, Source, VaultData};

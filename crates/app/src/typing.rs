@@ -10,7 +10,10 @@ use windows::Win32::{
     System::Threading::{
         GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     },
-    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow},
+    UI::WindowsAndMessaging::{
+        GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId,
+        SetForegroundWindow,
+    },
 };
 
 const LONGEST_WAIT: Duration = Duration::from_millis(2500);
@@ -31,6 +34,18 @@ impl Foreground {
         let window = Self(unsafe { GetForegroundWindow() }.0 as isize);
         let process = window.process();
         (process != 0 && process != std::process::id()).then_some(window)
+    }
+
+    /// The popup of an extension is a window of its own, which closes at once.
+    pub fn browser() -> Option<Self> {
+        let popup = Self::current()?;
+        // SAFETY: Windows checks the handle.
+        let owner = unsafe { GetAncestor(popup.handle(), GA_ROOTOWNER) };
+        Some(if owner.is_invalid() {
+            popup
+        } else {
+            Self(owner.0 as isize)
+        })
     }
 
     pub fn activate(self) {

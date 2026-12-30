@@ -18,13 +18,16 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use vault_core::{EntryId, Source, StoreState, Vault, VaultStore, import::site};
+use vault_core::{
+    EntryId, Secret, Source, StoreState, Vault, VaultStore, import::site, otp::OtpConfig, unix_now,
+};
 
 use crate::{
     browsers::{self, Browser, ExportWatch},
+    check_page::CheckState,
     drag,
     entries::Editor,
-    extension::Link,
+    extension::{Interrupted, Link},
     favicons::{self, Icons},
     frame,
     gate::{BackupPicker, NewPassword, Setup, ShowRecoveryKey, Unlock, on_enter},
@@ -33,6 +36,7 @@ use crate::{
     platform::{self, ClipboardTicket},
     quick::{QuickSearch, Shortcut},
     removal::Removal,
+    selection::Selection,
     settings_page::SettingsState,
     tray::{Tray, TrayEvent},
     updates::Updates,
@@ -64,6 +68,7 @@ pub enum Section {
     Authenticator,
     Secrets,
     Trash,
+    Check,
     Generator,
     Import,
     Settings,
@@ -84,9 +89,17 @@ pub struct Main {
     pub import: ImportState,
     pub settings: SettingsState,
     pub removal: Option<Removal>,
+    pub selection: Option<Selection>,
+    pub check: CheckState,
     pub icons: Icons,
     icon_hosts: HashSet<String>,
     _search: [Subscription; 2],
+}
+
+struct Copied {
+    ticket: ClipboardTicket,
+    until: Instant,
+    code: Option<(OtpConfig, Secret)>,
 }
 
 pub struct PassLocker {
@@ -104,7 +117,7 @@ pub struct PassLocker {
     pub shortcut_taken: bool,
     capture_blocked: bool,
     last_activity: Instant,
-    clipboard: Option<(ClipboardTicket, Instant)>,
+    clipboard: Option<Copied>,
     pub focus: FocusHandle,
     tray: Option<Tray>,
     _ticker: Task<()>,
@@ -198,6 +211,13 @@ impl PassLocker {
     fn on_tray(&mut self, event: TrayEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             TrayEvent::Open => self.show_window(window, cx),
+            TrayEvent::OpenForBrowser => {
+                let interrupted = Interrupted::now(!platform::is_shown(&*window));
+                self.show_window(window, cx);
+                if matches!(self.screen, Screen::Unlock(_)) {
+                    self.link.interrupted = interrupted;
+                }
+            }
             TrayEvent::Search => self.toggle_quick_search(window, cx),
             TrayEvent::Lock => self.lock(window, cx),
             TrayEvent::Quit => {
@@ -210,6 +230,7 @@ impl PassLocker {
 
     pub fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick.after_unlock = false;
+        self.link.interrupted = None;
         frame::open(&*window, cx);
         window.activate_window();
     }
@@ -301,6 +322,8 @@ impl PassLocker {
             revealed: None,
             shows_old_passwords: false,
             removal: None,
+            selection: None,
+            check: CheckState::default(),
             editor: None,
             generator: GeneratorState::new(window, cx),
             import: ImportState::default(),
@@ -323,6 +346,8 @@ impl PassLocker {
         if std::mem::take(&mut self.quick.after_unlock) {
             platform::hide(&*window);
             self.open_quick_search(cx);
+        } else if !window.has_active_dialog(cx) {
+            self.return_to_browser(window, cx);
         }
         cx.notify();
     }
@@ -349,6 +374,7 @@ impl PassLocker {
             .take_if(|shown| !groups.iter().any(|(name, _)| name == shown));
         self.sync_capture(window, cx);
         self.load_icons(cx);
+        self.check_passwords(cx);
         cx.notify();
         result
             .map_err(|error| {
@@ -361,12 +387,59 @@ impl PassLocker {
     }
 
     pub fn copy_quietly(&mut self, text: &str) -> windows::core::Result<()> {
+        self.put_on_clipboard(text, None)
+    }
+
+    pub fn copy_next_code(&mut self, id: EntryId) -> bool {
+        let Some(main) = self.main() else {
+            return false;
+        };
+        let data = &main.vault.data;
+        let config = data.get(id).and_then(|entry| entry.otp.clone());
+        let Some(config) = config.filter(|_| !data.leave_codes_uncopied) else {
+            return false;
+        };
+        config.code_at(unix_now()).is_ok_and(|code| {
+            let shown = code.clone();
+            self.put_on_clipboard(code.expose(), Some((config, shown)))
+                .is_ok()
+        })
+    }
+
+    fn renew_copied_code(&mut self) {
+        let Some(copied) = &mut self.clipboard else {
+            return;
+        };
+        let Some((config, shown)) = &mut copied.code else {
+            return;
+        };
+        let Ok(code) = config.code_at(unix_now()) else {
+            return;
+        };
+        if code == *shown || !platform::is_still_copied(copied.ticket) {
+            return;
+        }
+        if let Ok(ticket) = platform::copy_secret(code.expose()) {
+            copied.ticket = ticket;
+            *shown = code;
+        }
+    }
+
+    fn put_on_clipboard(
+        &mut self,
+        text: &str,
+        code: Option<(OtpConfig, Secret)>,
+    ) -> windows::core::Result<()> {
         #[cfg(feature = "ui-driver")]
         if let Some(file) = std::env::var_os("PASSLOCKER_TEST_CLIPBOARD") {
             return Ok(std::fs::write(file, text)?);
         }
         let ticket = platform::copy_secret(text)?;
-        self.clipboard = Some((ticket, Instant::now() + CLEAR_CLIPBOARD_AFTER));
+        self.clipboard = Some(Copied {
+            ticket,
+            until: Instant::now() + CLEAR_CLIPBOARD_AFTER,
+            code,
+        });
         Ok(())
     }
 
@@ -434,6 +507,10 @@ impl PassLocker {
                 cx,
             ),
         }
+    }
+
+    pub fn restore_capture(&self, window: &Window) {
+        let _ = platform::set_capture_blocked(window, self.capture_blocked);
     }
 
     fn has_note(&self, name: &str) -> bool {
@@ -518,16 +595,21 @@ impl PassLocker {
     }
 
     fn clear_clipboard(&mut self) {
-        if let Some((ticket, _)) = self.clipboard.take() {
-            platform::clear_clipboard(ticket);
+        if let Some(copied) = self.clipboard.take() {
+            platform::clear_clipboard(copied.ticket);
         }
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if self.clipboard.is_some_and(|(_, due)| now >= due) {
+        if self
+            .clipboard
+            .as_ref()
+            .is_some_and(|copied| now >= copied.until)
+        {
             self.clear_clipboard();
         }
+        self.renew_copied_code();
         let Screen::Main(main) = &self.screen else {
             return;
         };
@@ -572,12 +654,14 @@ impl PassLocker {
                 main.section = section;
                 main.source = source.clone();
                 main.group = group.clone();
+                main.selection = None;
                 main.selected = None;
                 main.revealed = None;
                 main.search
                     .update(cx, |search, cx| search.set_value("", window, cx));
                 cx.notify();
             }
+            this.check_passwords(cx);
         });
     }
 
@@ -672,6 +756,12 @@ impl PassLocker {
             ))
             .when(has_groups, |nav| nav.child(groups))
             .child(item(
+                "nav-check",
+                IconName::ListChecks,
+                "Password check".into(),
+                Section::Check,
+            ))
+            .child(item(
                 "nav-generator",
                 IconName::Dices,
                 "Generator".into(),
@@ -747,6 +837,7 @@ impl Render for PassLocker {
                     Section::Passwords | Section::Secrets | Section::Trash => {
                         self.entries_page(main, window, cx).into_any_element()
                     }
+                    Section::Check => self.check_page(main, window, cx).into_any_element(),
                     Section::Generator => self.generator_page(main, window, cx).into_any_element(),
                     Section::Import => self.import_page(main, window, cx).into_any_element(),
                     Section::Settings => self.settings_page(main, window, cx).into_any_element(),

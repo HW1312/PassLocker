@@ -24,7 +24,7 @@ use crate::{
     app::{Main, PassLocker, Section},
     browsers::{self, ExportWatch},
     panels::{pair, rows, section, setting, step, wide_page},
-    platform,
+    platform, scan,
     widgets::{hint, row},
 };
 
@@ -344,6 +344,15 @@ impl PassLocker {
         .detach();
     }
 
+    fn add_scanned(&mut self, found: scan::Found, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(main) = self.main() else { return };
+        match found {
+            Ok(found) => main.import.otp.add(found, Vec::new(), &main.vault.data),
+            Err(problem) => window.push_notification(Notification::error(problem), cx),
+        }
+        cx.notify();
+    }
+
     fn apply_otp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(preview) = self.main().map(|main| std::mem::take(&mut main.import.otp)) else {
             return;
@@ -525,6 +534,7 @@ impl PassLocker {
         {
             let new = preview.count(ImportStatus::New);
             let conflicts = preview.count(ImportStatus::Conflict);
+            let unusable = preview.unusable_codes();
             let preview = v_flex()
                 .gap_3()
                 .children(source.as_ref().map(|source| {
@@ -544,6 +554,14 @@ impl PassLocker {
                         })
                         .when(preview.empty_rows > 0, |lines| {
                             lines.child(format!("{} without login details, will be skipped", preview.empty_rows))
+                        })
+                        .when(preview.codes > 0, |lines| {
+                            lines.child(format!("{} with a one-time code", preview.codes))
+                        })
+                        .when(unusable > 0, |lines| {
+                            lines.child(div().text_color(cx.theme().warning).child(format!(
+                                "{unusable} with a one-time code PassLocker cannot show, such as Steam. It is kept in the note."
+                            )))
                         }),
                 )
                 .child(
@@ -564,13 +582,23 @@ impl PassLocker {
         } else {
             items.extend(self.profile_rows(main, cx));
             items.push(
-                row().child(
-                    Button::new("pick-csv")
-                        .outline()
-                        .icon(IconName::FileText)
-                        .label("Choose another CSV file …")
-                        .on_click(cx.listener(|this, _, window, cx| this.pick_csv(window, cx))),
-                ),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        row().child(
+                            Button::new("pick-csv")
+                                .outline()
+                                .icon(IconName::FileText)
+                                .label("Choose another CSV file …")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.pick_csv(window, cx)),
+                                ),
+                        ),
+                    )
+                    .child(hint(
+                        "For example from Bitwarden, KeePassXC or 1Password, one-time codes included.",
+                        cx,
+                    )),
             );
         }
         if let Some(path) = &self.leftover {
@@ -654,6 +682,7 @@ impl PassLocker {
             .children(warnings_hint)
             .child(
                 row()
+                    .flex_wrap()
                     .when(started, |buttons| {
                         buttons.child(
                             Button::new("apply-otp")
@@ -679,6 +708,7 @@ impl PassLocker {
                                 cx.listener(|this, _, window, cx| this.pick_otp_images(window, cx)),
                             ),
                     )
+                    .children(Self::scan_buttons(Self::add_scanned, cx))
                     .when(started, |buttons| {
                         buttons.child(Button::new("cancel-otp").ghost().label("Cancel").on_click(
                             cx.listener(|this, _, _, cx| {
@@ -698,10 +728,14 @@ impl PassLocker {
                     "In the app, choose “Transfer accounts → Export accounts”.",
                     cx,
                 ))
-                .child(step(2, "Get the QR codes onto your PC as images.", cx))
+                .child(step(
+                    2,
+                    "Get the QR codes onto your PC as images, or show them on its screen.",
+                    cx,
+                ))
                 .child(step(
                     3,
-                    "Choose them here, several at once if you like.",
+                    "Choose the images here, several at once if you like, or scan the screen.",
                     cx,
                 ))
         });

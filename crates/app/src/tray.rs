@@ -36,6 +36,7 @@ use crate::{platform::wide, quick::Shortcut};
 const CLASS: PCWSTR = w!("PassLockerTray");
 const ICON_EVENT: u32 = WM_APP + 1;
 const OPEN_WINDOW: u32 = WM_APP + 2;
+const OPEN_FOR_BROWSER: u32 = WM_APP + 3;
 const KEYBOARD_SELECT: u32 = NIN_SELECT | 1;
 const SHORTCUT_ID: i32 = 1;
 const SHORTCUT_KEY: VIRTUAL_KEY = if cfg!(feature = "ui-driver") {
@@ -48,6 +49,7 @@ const EMBEDDED_ICON: PCWSTR = PCWSTR(1 as _);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
+    OpenForBrowser,
     Search,
     Lock,
     Quit,
@@ -147,16 +149,21 @@ pub fn is_running(directory: &Path) -> bool {
     running(directory).is_some()
 }
 
-pub fn open_running(directory: &Path) -> bool {
+pub fn open_running(directory: &Path, for_browser: bool) -> bool {
     let Some(window) = running(directory) else {
         return false;
+    };
+    let message = if for_browser {
+        OPEN_FOR_BROWSER
+    } else {
+        OPEN_WINDOW
     };
     // SAFETY: `process` is a valid target, and Windows checks the handle.
     unsafe {
         let mut process = 0;
         GetWindowThreadProcessId(window, Some(&mut process));
         let _ = AllowSetForegroundWindow(process);
-        PostMessageW(Some(window), OPEN_WINDOW, WPARAM(0), LPARAM(0)).is_ok()
+        PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)).is_ok()
     }
 }
 
@@ -239,6 +246,7 @@ extern "system" fn on_message(
 ) -> LRESULT {
     match message {
         OPEN_WINDOW => send(TrayEvent::Open),
+        OPEN_FOR_BROWSER => send(TrayEvent::OpenForBrowser),
         WM_HOTKEY => send(TrayEvent::Search),
         ICON_EVENT => match lparam.0 as u32 & 0xFFFF {
             NIN_SELECT | KEYBOARD_SELECT => send(TrayEvent::Open),
