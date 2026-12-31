@@ -210,6 +210,7 @@ fn detect_qr_codes(picture: GrayImage) -> Vec<Zeroizing<String>> {
     let mut hints = DecodeHints {
         PossibleFormats: Some([BarcodeFormat::QR_CODE].into()),
         TryHarder: Some(true),
+        AlsoInverted: Some(true),
         ..Default::default()
     };
     let (width, height) = picture.dimensions();
@@ -593,7 +594,11 @@ mod tests {
             .build();
         image::imageops::overlay(&mut screen, &code, 2100, 900);
         let read = |picture: image::GrayImage| parse_qr_pixels(3840, 2160, picture.into_raw());
-        assert_eq!(read(screen).unwrap(), Some(vec![parse(link).unwrap()]));
+        let mut dark = screen.clone();
+        image::imageops::invert(&mut dark);
+        for screen in [screen, dark] {
+            assert_eq!(read(screen).unwrap(), Some(vec![parse(link).unwrap()]));
+        }
         assert_eq!(read(busy).unwrap(), None);
         assert_eq!(parse_qr_pixels(10, 10, vec![0; 5]).unwrap(), None);
     }

@@ -19,7 +19,8 @@ pub struct ImportItem {
     pub entry: Entry,
     pub status: ImportStatus,
     pub same_as: Option<EntryId>,
-    pub unusable_code: Option<Secret>,
+    pub code_for_note: Option<Secret>,
+    pub new_websites: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,27 +39,43 @@ impl ImportPreview {
     }
 
     pub fn unusable_codes(&self) -> usize {
+        self.codes_for_notes(false)
+    }
+
+    pub fn other_codes(&self) -> usize {
+        self.codes_for_notes(true)
+    }
+
+    fn codes_for_notes(&self, usable: bool) -> usize {
         self.items
             .iter()
-            .filter(|item| item.unusable_code.is_some())
+            .filter(|item| item.code_for_note.is_some() && item.entry.otp.is_some() == usable)
             .count()
+    }
+
+    pub fn new_websites(&self) -> usize {
+        self.items.iter().map(|item| item.new_websites.len()).sum()
     }
 
     pub fn apply(self, data: &mut VaultData, source: Option<&Source>, now: u64) -> Result<usize> {
         let mut added = 0;
         for mut item in self.items {
-            if let Some(code) = &item.unusable_code {
+            if let Some(code) = &item.code_for_note {
                 let entry = match item.same_as {
                     Some(id) => data.get_mut(id)?,
                     None => &mut item.entry,
                 };
-                entry.notes = with_unusable_code(&entry.notes, code);
+                entry.notes = with_code(&entry.notes, code);
             }
             let id = match item.same_as {
                 Some(id) => {
                     let known = data.get_mut(id)?;
                     if known.otp.is_none() && item.entry.otp.is_some() {
                         known.otp = item.entry.otp;
+                        known.updated_at = now;
+                    }
+                    if !item.new_websites.is_empty() {
+                        known.more_urls.append(&mut item.new_websites);
                         known.updated_at = now;
                     }
                     id
@@ -81,7 +98,7 @@ impl ImportPreview {
     }
 }
 
-fn with_unusable_code(notes: &Secret, code: &Secret) -> Secret {
+fn with_code(notes: &Secret, code: &Secret) -> Secret {
     let line = format!("One-time code from the import: {}", code.expose());
     if notes.expose().contains(&line) {
         notes.clone()
@@ -90,20 +107,44 @@ fn with_unusable_code(notes: &Secret, code: &Secret) -> Secret {
     }
 }
 
-fn split_websites(text: &str) -> impl Iterator<Item = &str> {
-    let mut starts: Vec<usize> = ["http://", "https://"]
-        .iter()
-        .flat_map(|scheme| text.match_indices(scheme))
-        .map(|(start, _)| start)
-        .filter(|start| text[..*start].ends_with(','))
-        .collect();
-    starts.push(0);
-    starts.sort_unstable();
-    let ends: Vec<usize> = starts.iter().skip(1).copied().chain([text.len()]).collect();
-    starts
-        .into_iter()
-        .zip(ends)
-        .map(|(start, end)| text[start..end].trim_end_matches(',').trim())
+/// Other password managers join several addresses with commas, but an address
+/// can contain commas too.
+fn split_websites(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for part in text.split(',') {
+        match found.last_mut() {
+            Some(before) if !starts_address(part.trim()) => {
+                before.push(',');
+                before.push_str(part);
+            }
+            _ => found.push(part.trim_start().to_owned()),
+        }
+    }
+    for address in &mut found {
+        *address = address.trim_end_matches(',').trim().to_owned();
+    }
+    found.retain(|address| !address.is_empty());
+    found.sort_by_key(|address| !is_web(address));
+    found
+}
+
+fn is_web(address: &str) -> bool {
+    let scheme = address.split_once("://").map(|(scheme, _)| scheme);
+    scheme.is_none_or(|scheme| ["http", "https"].contains(&scheme.to_lowercase().as_str()))
+}
+
+fn starts_address(text: &str) -> bool {
+    if let Some((scheme, _)) = text.split_once("://") {
+        return scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|letter| letter.is_ascii_alphanumeric() || "+-.".contains(letter));
+    }
+    let host = text.split(['/', '?', '#', ':']).next().unwrap_or(text);
+    let is_host = host
+        .chars()
+        .all(|letter| letter.is_alphanumeric() || "-.".contains(letter));
+    is_host && psl::domain(host.as_bytes()).is_some_and(|domain| domain.suffix().is_known())
 }
 
 #[derive(Default)]
@@ -150,10 +191,10 @@ pub fn preview_csv(bytes: &[u8], existing: &VaultData, now: u64) -> Result<Impor
 
     let mut known: HashMap<(String, String), Vec<(Secret, EntryId)>> = HashMap::new();
     for entry in existing.active().filter(|entry| !entry.is_secret()) {
-        known
-            .entry(account_key(entry))
-            .or_default()
-            .push((entry.password.clone(), entry.id));
+        for key in account_keys(entry) {
+            let same = known.entry(key).or_default();
+            same.push((entry.password.clone(), entry.id));
+        }
     }
 
     let mut codes: HashMap<EntryId, OtpConfig> = existing
@@ -165,8 +206,8 @@ pub fn preview_csv(bytes: &[u8], existing: &VaultData, now: u64) -> Result<Impor
     for record in reader.records() {
         let record = record.map_err(unreadable)?;
         let field = |column: Option<usize>| column.and_then(|i| record.get(i)).unwrap_or("");
-        let mut websites = split_websites(field(columns.url).trim());
-        let url = websites.next().unwrap_or("");
+        let mut websites = split_websites(field(columns.url)).into_iter();
+        let url = websites.next().unwrap_or_default();
         let username = match field(columns.username).trim() {
             "" => field(columns.email).trim(),
             username => username,
@@ -179,45 +220,56 @@ pub fn preview_csv(bytes: &[u8], existing: &VaultData, now: u64) -> Result<Impor
         }
 
         let title = match field(columns.title).trim() {
-            "" => site(url),
+            "" => site(&url),
             title => title.to_owned(),
         };
         let mut entry = Entry::new(title, now)?;
-        entry.url = url.to_owned();
-        entry.more_urls = websites.map(str::to_owned).collect();
+        entry.url = url;
+        entry.more_urls = websites.collect();
         entry.username = username.to_owned();
         entry.password = Secret::new(password);
         entry.otp = read_code(code);
         entry.notes = Secret::new(field(columns.notes));
 
-        let passwords = known.entry(account_key(&entry)).or_default();
+        let keys = account_keys(&entry);
+        let mut passwords = keys.iter().filter_map(|key| known.get(key)).flatten();
+        let is_known = passwords.clone().next().is_some();
         let same_as = passwords
-            .iter()
             .find(|(password, _)| *password == entry.password)
             .map(|(_, id)| *id);
-        let status = if same_as.is_some() {
-            ImportStatus::Duplicate
-        } else if passwords.is_empty() {
-            ImportStatus::New
-        } else {
-            ImportStatus::Conflict
+        let status = match same_as {
+            Some(_) => ImportStatus::Duplicate,
+            None if is_known => ImportStatus::Conflict,
+            None => ImportStatus::New,
         };
-        if status != ImportStatus::Duplicate {
-            passwords.push((entry.password.clone(), entry.id));
-        }
-        if let Some(code) = &entry.otp {
-            let kept = codes.entry(same_as.unwrap_or(entry.id));
-            if matches!(kept, std::collections::hash_map::Entry::Vacant(_)) {
-                preview.codes += 1;
+        let id = same_as.unwrap_or(entry.id);
+        let mut new_websites = Vec::new();
+        let websites: Vec<_> = entry.websites().cloned().collect();
+        for (index, key) in keys.into_iter().enumerate() {
+            let same = known.entry(key).or_default();
+            if same.iter().any(|(_, known)| *known == id) {
+                continue;
             }
-            kept.or_insert_with(|| code.clone());
+            same.push((entry.password.clone(), id));
+            if same_as.is_some() {
+                new_websites.extend(websites.get(index).cloned());
+            }
         }
-        let unusable_code = (entry.otp.is_none() && !code.is_empty()).then(|| Secret::new(code));
+        let had_code = codes.contains_key(&id);
+        if let Some(code) = &entry.otp
+            && !had_code
+        {
+            codes.insert(id, code.clone());
+            preview.codes += 1;
+        }
+        let is_shown = entry.otp.is_some() && codes.get(&id) == entry.otp.as_ref();
+        let code_for_note = (!is_shown && !code.is_empty()).then(|| Secret::new(code));
         preview.items.push(ImportItem {
             entry,
             status,
             same_as,
-            unusable_code,
+            code_for_note,
+            new_websites,
         });
     }
     Ok(preview)
@@ -321,13 +373,15 @@ fn belongs_to(account: &OtpAccount, entry: &Entry) -> bool {
             || compact(&entry.title).contains(&issuer))
 }
 
-fn account_key(entry: &Entry) -> (String, String) {
-    let place = if entry.url.is_empty() {
-        entry.title.to_lowercase()
-    } else {
-        site(&entry.url)
-    };
-    (place, entry.username.to_lowercase())
+/// One for every website, in the same order.
+fn account_keys(entry: &Entry) -> Vec<(String, String)> {
+    let mut places: Vec<String> = entry.websites().map(|url| site(url)).collect();
+    if places.is_empty() {
+        places.push(entry.title.to_lowercase());
+    }
+    let username = entry.username.to_lowercase();
+    let keys = places.into_iter().map(|place| (place, username.clone()));
+    keys.collect()
 }
 
 pub fn site(url: &str) -> String {
@@ -440,6 +494,55 @@ mod tests {
                 .expose()
                 .starts_with("Hi\n\nOne-time code")
         );
+    }
+
+    #[test]
+    fn several_addresses_are_told_apart_from_commas_in_one() {
+        for (text, expected) in [
+            (
+                "https://a.com, https://b.com",
+                vec!["https://a.com", "https://b.com"],
+            ),
+            (
+                "androidapp://com.shop,https://shop.com",
+                vec!["https://shop.com", "androidapp://com.shop"],
+            ),
+            ("shop.de,shop.com/login", vec!["shop.de", "shop.com/login"]),
+            ("https://a.com/x,y?z=1,2", vec!["https://a.com/x,y?z=1,2"]),
+            ("https://a.com/x,1.2.html", vec!["https://a.com/x,1.2.html"]),
+            ("https://a.com,", vec!["https://a.com"]),
+            ("", vec![]),
+        ] {
+            assert_eq!(split_websites(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn nothing_of_a_known_login_gets_lost() {
+        let (old, new) = ("JBSWY3DPEHPK3PXP", "GEZDGNBVGY3TQOJQ");
+        let mut data = VaultData::default();
+        let import = |data: &mut VaultData, rows: &str| {
+            let csv = format!("url,username,password,totp\n{rows}");
+            let preview = preview_csv(csv.as_bytes(), data, 1).unwrap();
+            let seen = (preview.codes, preview.other_codes(), preview.new_websites());
+            (seen, preview.apply(data, None, 2).unwrap())
+        };
+        let first = format!("https://shop.de,anna,x,{old}\n");
+        assert_eq!(import(&mut data, &first), ((1, 0, 0), 1));
+        let second = format!("\"https://shop.de,https://shop.com\",anna,x,{new}\n");
+        assert_eq!(import(&mut data, &second), ((0, 1, 1), 0));
+        let entry = data.search("shop", false)[0].clone();
+        assert_eq!(entry.more_urls, ["https://shop.com"]);
+        assert_eq!(entry.otp, read_code(old));
+        assert!(entry.notes.expose().contains(new));
+
+        let before = data.clone();
+        assert_eq!(import(&mut data, &second), ((0, 1, 0), 0));
+        assert_eq!(
+            import(&mut data, "https://www.shop.com/a,Anna,x,\n"),
+            ((0, 0, 0), 0)
+        );
+        assert_eq!(data, before);
     }
 
     #[test]

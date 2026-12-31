@@ -397,7 +397,9 @@ impl Quick {
         let Screen::Main(main) = &self.app.read(cx).screen else {
             return;
         };
-        let parts = main.vault.data.get(id).map(typed_parts).unwrap_or_default();
+        let entry = main.vault.data.get(id);
+        let has_password = entry.is_some_and(|entry| !entry.password.is_empty());
+        let parts = entry.map(typed_parts).unwrap_or_default();
         if parts.is_empty() {
             return;
         }
@@ -419,7 +421,9 @@ impl Quick {
                 .background_spawn(async move { typing::type_into(target, &parts) })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                let copied = typed.is_ok() && this.app.update(cx, |app, _| app.copy_next_code(id));
+                let copied = typed.is_ok()
+                    && has_password
+                    && this.app.update(cx, |app, _| app.copy_next_code(id));
                 let outcome = match typed {
                     Ok(()) if copied => {
                         Outcome::Done("Typed in".into(), "Press Enter, then Ctrl+V for the code")

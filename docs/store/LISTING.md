@@ -40,7 +40,7 @@ Texts and answers for the developer dashboard. Create the package with
 > extension is exactly the code on GitHub, neither minified nor bundled.
 
 **Images:** `extension/icons/128.png` is the store icon and comes with the
-package. `screenshot-1.png` to `screenshot-3.png` (1280×800) and `promo.png`
+package. `screenshot-1.png` to `screenshot-4.png` (1280×800) and `promo.png`
 (440×280) are in this folder.
 
 **Homepage:** https://github.com/HW1312/PassLocker
@@ -131,5 +131,5 @@ No account needed. Requires Windows 10/11.
 4. Settings: turn on "Allow the browser extension".
 5. Open https://github.com/login, click the extension icon, agree.
 6. Click "Allow" in PassLocker.
-7. The list comes back. Pick the login. It is filled in.
+7. Click the icon again if the list is closed. Pick the login.
 ```

@@ -69,7 +69,8 @@ fn expiry(text: &str) -> Option<(u32, u32)> {
         _ => return None,
     };
     let month = month.parse().ok()?;
-    (1..=12).contains(&month).then_some((month, full_year))
+    let is_possible = (1..=12).contains(&month) && (2000..2100).contains(&full_year);
+    is_possible.then_some((month, full_year))
 }
 
 pub fn summary(card: &Entry) -> String {
@@ -113,6 +114,17 @@ mod tests {
             })
             .collect();
         card
+    }
+
+    #[test]
+    fn impossible_dates_are_left_out() {
+        for text in [
+            "12/0000", "12/0009", "00/27", "13/27", "0000", "12/9999", "soon",
+        ] {
+            let card = card(&[(NUMBER, "4111 1111 1111 1234"), (EXPIRES, text)]);
+            assert_eq!(CardPart::CardYear.of(&card), None, "{text}");
+            assert_eq!(summary(&card), "•••• 1234", "{text}");
+        }
     }
 
     #[test]

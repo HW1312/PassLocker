@@ -12,9 +12,12 @@ globalThis.passlocker = (() => {
     card_name: ["cc-name", /card.?holder|name.?on.?(the.?)?card|card.?name|cc.?name|karteninhaber/i],
     card_month: ["cc-exp-month", /(exp|valid)\w*.?(month|mm\b|mon\b)|(card|cc).?month|ablaufmonat/i],
     card_year: ["cc-exp-year", /(exp|valid)\w*.?(year|yy)|(card|cc).?year|ablaufjahr/i],
-    card_expiry: ["cc-exp", /(card|cc).?exp|expir|exp.?date|valid.?(thru|until|to\b)|mm ?[/.-] ?(yy|jj)|ablaufdatum|g(ü|ue)ltig.?bis/i],
+    card_expiry: ["cc-exp", /(card|cc).?exp|expir|exp.?date|valid.?(thru|until|to\b)|mm ?[/.-]? ?(yy|jj)|month.?year|ablaufdatum|g(ü|ue)ltig.?bis/i],
     card_code: ["cc-csc", /cvc|cvv|csc\b|(card|security|verification).?code|pr(ü|ue)f(nummer|ziffer)|sicherheitscode/i],
   };
+  const MONTH_AND_YEAR = /mm ?[/.-]? ?(yy|jj)|month.{0,3}year|monat.{0,3}jahr/i;
+  const NUMBER_BOXES = 4;
+  const MONTHS = 12;
   const OTHER_CARD = /gift|loyal|member|bonus|voucher|insurance|(^|[^a-z])id.?card|geschenk|gutschein|kunden/i;
   const PAYMENT_FRAME = /js\.stripe|adyen|braintree|checkout\.com|mollie|worldpay|datatrans|saferpay|payment|credit.?card|card.?(number|field)/i;
 
@@ -49,6 +52,27 @@ globalThis.passlocker = (() => {
     return described(input, pattern) || labels.some((text) => pattern.test(text));
   }
 
+  function isWholeExpiry(input) {
+    if (input instanceof HTMLSelectElement || [1, 2].includes(input.maxLength)) return false;
+    const saysOnePart = described(input, CARD.card_month[1]) || described(input, CARD.card_year[1]);
+    return described(input, MONTH_AND_YEAR) || (!saysOnePart && labelled(input, MONTH_AND_YEAR));
+  }
+
+  function numberBoxes(number, inputs) {
+    const start = inputs.indexOf(number);
+    const boxes = inputs.slice(start, start + NUMBER_BOXES);
+    const isSplit =
+      boxes.length === NUMBER_BOXES &&
+      boxes.every(
+        (input) =>
+          input.maxLength === 4 &&
+          input.form === number.form &&
+          !labelled(input, CARD.card_code[1]) &&
+          !labelled(input, CARD.card_expiry[1]),
+      );
+    return isSplit ? boxes : [number];
+  }
+
   function findCard(all) {
     const usable = all.filter(
       (input) =>
@@ -64,13 +88,18 @@ globalThis.passlocker = (() => {
     const number = pick(usable.filter(isNumber), CARD.card_number);
     if (!number) return {};
     const card = { card_number: number };
-    let others = usable.filter((input) => input !== number && input.form === number.form);
+    const boxes = numberBoxes(number, usable);
+    let others = usable.filter((input) => !boxes.includes(input) && input.form === number.form);
     for (const [name, wanted] of Object.entries(CARD)) {
-      const input = card[name] ? undefined : pick(others, wanted);
+      const isPart = name === "card_month" || name === "card_year";
+      const fitting = isPart ? others.filter((input) => !isWholeExpiry(input)) : others;
+      const input = card[name] ? undefined : pick(fitting, wanted);
       if (input) card[name] = input;
       others = others.filter((other) => other !== input);
     }
-    return card;
+    const isSure = has(number, "cc-number") || Object.keys(card).some((name) => /month|year|expiry|code/.test(name));
+    const logsIn = others.some((input) => input.type === "password");
+    return isSure || !logsIn ? card : {};
   }
 
   function partsOf(card) {
@@ -221,10 +250,17 @@ globalThis.passlocker = (() => {
     flash(input);
   }
 
-  function choose(select, wanted) {
-    const isWanted = (text) => Number.parseInt(text, 10) % 100 === wanted % 100;
+  function optionFor(select, wanted, isMonth) {
     const options = [...select.options];
-    const option = options.find(({ text }) => isWanted(text)) ?? options.find(({ value }) => isWanted(value));
+    const isWanted = (text) => Number.parseInt(text, 10) % 100 === wanted % 100;
+    const shown = options.find(({ text }) => isWanted(text));
+    if (shown) return shown;
+    const isListOfNames = isMonth && [MONTHS, MONTHS + 1].includes(options.length);
+    return isListOfNames ? options.at(wanted - 1 - MONTHS) : options.find(({ value }) => isWanted(value));
+  }
+
+  function choose(select, wanted, isMonth) {
+    const option = optionFor(select, wanted, isMonth);
     if (!option) return;
     select.value = option.value;
     select.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
@@ -240,11 +276,14 @@ globalThis.passlocker = (() => {
 
   function fillCard(values) {
     const { card_month: month, card_year: year } = values;
-    for (const [name, input] of Object.entries(findCard(allInputs(document)))) {
+    const all = allInputs(document);
+    for (const [name, input] of Object.entries(findCard(all))) {
       const value = name === "card_expiry" ? month && year && expiryFor(input, month, year) : values[name];
       if (!value) continue;
       const isShortYear = name === "card_year" && (input.maxLength === 2 || /^(yy|jj)$/i.test(input.placeholder));
-      if (input instanceof HTMLSelectElement) choose(input, Number(value));
+      const boxes = name === "card_number" ? numberBoxes(input, all.filter(isVisible)) : [input];
+      if (input instanceof HTMLSelectElement) choose(input, Number(value), name === "card_month");
+      else if (boxes.length > 1) boxes.forEach((box, index) => type(box, value.slice(index * 4, index * 4 + 4)));
       else type(input, isShortYear ? value.slice(-2) : value);
     }
   }

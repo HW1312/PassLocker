@@ -271,6 +271,17 @@ impl Interrupted {
             since: Instant::now(),
         })
     }
+
+    /// The browser may ask again while PassLocker is already in front.
+    fn latest(before: Option<Self>, now: Option<Self>) -> Option<Self> {
+        let before = before.filter(|before| before.since.elapsed() < RETURN_WITHIN);
+        let was_hidden = before.as_ref().is_some_and(|before| before.hide);
+        let latest = now.or(before)?;
+        Some(Self {
+            hide: latest.hide || was_hidden,
+            ..latest
+        })
+    }
 }
 
 fn is_trusted(data: &VaultData, browser: &Program) -> bool {
@@ -285,6 +296,11 @@ fn is_trusted(data: &VaultData, browser: &Program) -> bool {
 impl Link {
     pub fn stop_asking(&mut self) {
         self.asking = false;
+        self.interrupted = None;
+    }
+
+    pub fn is_asking(&self) -> bool {
+        self.asking
     }
 }
 
@@ -618,10 +634,15 @@ impl PassLocker {
             .detach();
     }
 
-    fn ask_to_allow(&mut self, browser: Program, window: &mut Window, cx: &mut Context<Self>) {
-        let interrupted = Interrupted::now(!platform::is_shown(&*window));
+    pub fn show_for_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Interrupted::now(!platform::is_shown(&*window));
+        let before = self.link.interrupted.take();
         self.show_window(window, cx);
-        self.link.interrupted = interrupted;
+        self.link.interrupted = Interrupted::latest(before, now);
+    }
+
+    fn ask_to_allow(&mut self, browser: Program, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_for_browser(window, cx);
         if std::mem::replace(&mut self.link.asking, true) {
             return;
         }

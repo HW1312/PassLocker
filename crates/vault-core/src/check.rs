@@ -14,7 +14,7 @@ pub enum Weakness {
 pub struct Candidate {
     id: EntryId,
     title: String,
-    url: String,
+    websites: Vec<String>,
     username: String,
     password: Secret,
 }
@@ -43,14 +43,7 @@ impl PasswordCheck {
         }
         let mut reused: Vec<Vec<&Candidate>> = by_password
             .into_values()
-            .filter(|entries| {
-                entries
-                    .iter()
-                    .map(|entry| account(entry))
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    > 1
-            })
+            .filter(|entries| count_accounts(entries) > 1)
             .collect();
         reused.sort_by_cached_key(|entries| {
             (
@@ -76,7 +69,7 @@ impl VaultData {
             .map(|entry| Candidate {
                 id: entry.id,
                 title: entry.title.clone(),
-                url: entry.url.clone(),
+                websites: entry.websites().cloned().collect(),
                 username: entry.username.clone(),
                 password: entry.password.clone(),
             })
@@ -84,16 +77,33 @@ impl VaultData {
     }
 }
 
-fn account(entry: &Candidate) -> (String, String) {
-    let place = domain(&entry.url).unwrap_or_else(|| entry.title.to_lowercase());
-    (place, entry.username.to_lowercase())
+/// Entries that share a website and the username belong to the same account.
+fn count_accounts(entries: &[&Candidate]) -> usize {
+    let mut accounts: Vec<BTreeSet<(String, String)>> = Vec::new();
+    for entry in entries {
+        let username = entry.username.to_lowercase();
+        let places = entry.websites.iter().filter_map(|url| domain(url));
+        let mut own: BTreeSet<_> = places.map(|place| (place, username.clone())).collect();
+        if own.is_empty() {
+            own.insert((entry.title.to_lowercase(), username));
+        }
+        accounts.retain(|other| {
+            let is_other = other.is_disjoint(&own);
+            if !is_other {
+                own.extend(other.iter().cloned());
+            }
+            is_other
+        });
+        accounts.push(own);
+    }
+    accounts.len()
 }
 
 fn weakness(entry: &Candidate) -> Option<Weakness> {
-    let place = site(&entry.url);
-    let known = [entry.title.as_str(), entry.username.as_str(), &place];
-    let known: Vec<&str> = known
+    let places: Vec<String> = entry.websites.iter().map(|url| site(url)).collect();
+    let known: Vec<&str> = [entry.title.as_str(), entry.username.as_str()]
         .into_iter()
+        .chain(places.iter().map(String::as_str))
         .flat_map(|text| std::iter::once(text).chain(text.split(['.', '@', ' ', '-', '_'])))
         .filter(|text| text.len() > 2)
         .collect();
@@ -124,6 +134,20 @@ mod tests {
         let id = entry.id;
         data.upsert(entry, 1);
         id
+    }
+
+    #[test]
+    fn one_account_on_several_websites_is_no_reuse() {
+        let mut data = VaultData::default();
+        add(&mut data, "A", "https://amazon.de", "anna", "x");
+        add(&mut data, "B", "https://amazon.com", "anna", "x");
+        let check = |data: &VaultData| PasswordCheck::of(&data.passwords_to_check()).reused.len();
+        assert_eq!(check(&data), 1);
+        let both = add(&mut data, "C", "https://amazon.de", "anna", "x");
+        data.get_mut(both).unwrap().more_urls = vec!["https://amazon.com".into()];
+        assert_eq!(check(&data), 0);
+        add(&mut data, "D", "https://shop.test", "anna", "x");
+        assert_eq!(check(&data), 1);
     }
 
     #[test]

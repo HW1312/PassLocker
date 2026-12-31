@@ -535,6 +535,7 @@ impl PassLocker {
             let new = preview.count(ImportStatus::New);
             let conflicts = preview.count(ImportStatus::Conflict);
             let unusable = preview.unusable_codes();
+            let (others, websites) = (preview.other_codes(), preview.new_websites());
             let preview = v_flex()
                 .gap_3()
                 .children(source.as_ref().map(|source| {
@@ -557,6 +558,14 @@ impl PassLocker {
                         })
                         .when(preview.codes > 0, |lines| {
                             lines.child(format!("{} with a one-time code", preview.codes))
+                        })
+                        .when(websites > 0, |lines| {
+                            lines.child(format!("{websites} more websites for logins you already have"))
+                        })
+                        .when(others > 0, |lines| {
+                            lines.child(div().text_color(cx.theme().warning).child(format!(
+                                "{others} with a different one-time code than in the vault. It is kept in the note."
+                            )))
                         })
                         .when(unusable > 0, |lines| {
                             lines.child(div().text_color(cx.theme().warning).child(format!(

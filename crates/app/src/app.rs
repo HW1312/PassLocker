@@ -27,7 +27,7 @@ use crate::{
     check_page::CheckState,
     drag,
     entries::Editor,
-    extension::{Interrupted, Link},
+    extension::Link,
     favicons::{self, Icons},
     frame,
     gate::{BackupPicker, NewPassword, Setup, ShowRecoveryKey, Unlock, on_enter},
@@ -212,10 +212,10 @@ impl PassLocker {
         match event {
             TrayEvent::Open => self.show_window(window, cx),
             TrayEvent::OpenForBrowser => {
-                let interrupted = Interrupted::now(!platform::is_shown(&*window));
-                self.show_window(window, cx);
-                if matches!(self.screen, Screen::Unlock(_)) {
-                    self.link.interrupted = interrupted;
+                if matches!(self.screen, Screen::Unlock(_)) || self.link.is_asking() {
+                    self.show_for_browser(window, cx);
+                } else {
+                    self.show_window(window, cx);
                 }
             }
             TrayEvent::Search => self.toggle_quick_search(window, cx),
