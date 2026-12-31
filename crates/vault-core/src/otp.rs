@@ -48,6 +48,16 @@ pub struct OtpImport {
     pub part: Option<(u32, u32)>,
 }
 
+impl OtpAccount {
+    pub fn name(&self) -> String {
+        match (self.issuer.as_str(), self.account.as_str()) {
+            ("", "") => "Code without a name".into(),
+            (name, "") | ("", name) => name.into(),
+            (issuer, account) => format!("{issuer}, {account}"),
+        }
+    }
+}
+
 impl OtpConfig {
     pub fn from_base32(secret: &str) -> Result<Self> {
         Self::new(secret, Algorithm::Sha1, 6, 30)
@@ -451,6 +461,22 @@ mod tests {
             let actual = [&sha1, &sha256, &sha512].map(|config| config.code_at(time).unwrap());
             assert_eq!(actual.each_ref().map(Secret::expose), expected, "T={time}");
         }
+    }
+
+    #[test]
+    fn a_code_is_named_after_what_is_known() {
+        let name = |issuer: &str, account: &str| {
+            OtpAccount {
+                issuer: issuer.into(),
+                account: account.into(),
+                config: OtpConfig::from_base32("JBSWY3DPEHPK3PXP").unwrap(),
+            }
+            .name()
+        };
+        assert_eq!(name("GitHub", "anna"), "GitHub, anna");
+        assert_eq!(name("GitHub", ""), "GitHub");
+        assert_eq!(name("", "anna"), "anna");
+        assert_eq!(name("", ""), "Code without a name");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, WindowExt,
         button::{Button, ButtonVariant, ButtonVariants},
+        checkbox::Checkbox,
         h_flex,
         notification::Notification,
         spinner::Spinner,
@@ -44,6 +45,7 @@ struct CsvPreview {
 #[derive(Default)]
 struct OtpPreview {
     found: Vec<OtpImport>,
+    skipped: Vec<usize>,
     matched: Vec<(OtpAccount, OtpTarget)>,
     failed: Vec<String>,
     reading: bool,
@@ -83,8 +85,39 @@ impl OtpPreview {
             }
         }
         self.failed = failed;
-        let accounts = self.found.iter().flat_map(|import| import.accounts.clone());
-        self.matched = import::match_otp(accounts.collect(), data);
+        self.match_chosen(data);
+    }
+
+    fn accounts(&self) -> impl Iterator<Item = &OtpAccount> {
+        self.found.iter().flat_map(|import| &import.accounts)
+    }
+
+    fn match_chosen(&mut self, data: &VaultData) {
+        let chosen = self
+            .accounts()
+            .enumerate()
+            .filter(|(index, _)| !self.skipped.contains(index))
+            .map(|(_, account)| account.clone());
+        self.matched = import::match_otp(chosen.collect(), data);
+    }
+
+    fn choose(&mut self, index: usize, chosen: bool, data: &VaultData) {
+        self.skipped.retain(|skipped| *skipped != index);
+        if !chosen {
+            self.skipped.push(index);
+        }
+        self.match_chosen(data);
+    }
+
+    fn rows(&self) -> Vec<(&OtpAccount, Option<OtpTarget>)> {
+        let mut targets = self.matched.iter().map(|(_, target)| *target);
+        self.accounts()
+            .enumerate()
+            .map(|(index, account)| {
+                let skipped = self.skipped.contains(&index);
+                (account, if skipped { None } else { targets.next() })
+            })
+            .collect()
     }
 
     fn missing(&self) -> Option<String> {
@@ -650,7 +683,7 @@ impl PassLocker {
             .iter()
             .filter(|(_, target)| *target != OtpTarget::Duplicate)
             .count();
-        let started = !preview.matched.is_empty();
+        let started = preview.accounts().next().is_some();
         let warnings = preview.warnings();
         if !preview.failed.is_empty() {
             warnings_hint = Some(hint(
@@ -658,77 +691,96 @@ impl PassLocker {
                 cx,
             ));
         }
-        let found = v_flex()
-            .gap_3()
-            .children(preview.matched.iter().map(|(account, target)| {
-                let effect = match target {
-                    OtpTarget::Attach(id) => format!(
-                        "→ added to “{}”",
-                        main.vault
-                            .data
-                            .get(*id)
-                            .map_or("?", |entry| entry.title.as_str())
-                    ),
-                    OtpTarget::New => "→ new entry".into(),
-                    OtpTarget::Duplicate => "already in the vault".into(),
-                };
-                row()
-                    .w_full()
-                    .justify_between()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("{} {}", account.issuer, account.account)),
-                    )
-                    .child(hint(effect, cx).flex_none())
-            }))
-            .children(
-                warnings
-                    .into_iter()
-                    .map(|warning| div().text_color(cx.theme().warning).child(warning)),
-            )
-            .children(warnings_hint)
-            .child(
-                row()
-                    .flex_wrap()
-                    .when(started, |buttons| {
-                        buttons.child(
-                            Button::new("apply-otp")
-                                .primary()
-                                .label(format!("Import {changes}"))
-                                .disabled(changes == 0 || preview.reading)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.apply_otp(window, cx)),
-                                ),
-                        )
-                    })
-                    .child(
-                        Button::new("pick-otp")
-                            .outline()
-                            .icon(IconName::QrCode)
-                            .label(if started {
-                                "Add more images …"
-                            } else {
-                                "Choose QR images …"
-                            })
-                            .loading(preview.reading)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.pick_otp_images(window, cx)),
+        let found =
+            v_flex()
+                .gap_3()
+                .children(preview.rows().into_iter().enumerate().map(
+                    |(index, (account, target))| {
+                        let effect = match target {
+                            None => "not imported".into(),
+                            Some(OtpTarget::Attach(id)) => format!(
+                                "→ added to “{}”",
+                                main.vault
+                                    .data
+                                    .get(id)
+                                    .map_or("?", |entry| entry.title.as_str())
                             ),
-                    )
-                    .children(Self::scan_buttons(Self::add_scanned, cx))
-                    .when(started, |buttons| {
-                        buttons.child(Button::new("cancel-otp").ghost().label("Cancel").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(main) = this.main() {
-                                    main.import.otp = OtpPreview::default();
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                    }),
-            );
+                            Some(OtpTarget::New) => "→ new entry".into(),
+                            Some(OtpTarget::Duplicate) => "already in the vault".into(),
+                        };
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .child(
+                                Checkbox::new(("otp-chosen", index))
+                                    .min_w_0()
+                                    .label(account.name())
+                                    .checked(
+                                        target.is_some_and(|target| target != OtpTarget::Duplicate),
+                                    )
+                                    .disabled(target == Some(OtpTarget::Duplicate))
+                                    .on_change(cx.listener(move |this, chosen: &bool, _, cx| {
+                                        if let Some(main) = this.main() {
+                                            main.import.otp.choose(
+                                                index,
+                                                *chosen,
+                                                &main.vault.data,
+                                            );
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(hint(effect, cx).flex_none())
+                    },
+                ))
+                .children(
+                    warnings
+                        .into_iter()
+                        .map(|warning| div().text_color(cx.theme().warning).child(warning)),
+                )
+                .children(warnings_hint)
+                .child(
+                    row()
+                        .flex_wrap()
+                        .when(started, |buttons| {
+                            buttons.child(
+                                Button::new("apply-otp")
+                                    .primary()
+                                    .label(format!("Import {changes}"))
+                                    .disabled(changes == 0 || preview.reading)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_otp(window, cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("pick-otp")
+                                .outline()
+                                .icon(IconName::QrCode)
+                                .label(if started {
+                                    "Add more images …"
+                                } else {
+                                    "Choose QR images …"
+                                })
+                                .loading(preview.reading)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_otp_images(window, cx)
+                                })),
+                        )
+                        .children(Self::scan_buttons(Self::add_scanned, cx))
+                        .when(started, |buttons| {
+                            buttons.child(
+                                Button::new("cancel-otp").ghost().label("Cancel").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(main) = this.main() {
+                                            main.import.otp = OtpPreview::default();
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            )
+                        }),
+                );
         let steps = (!started).then(|| {
             v_flex()
                 .gap_3()
@@ -757,5 +809,52 @@ impl PassLocker {
         if let Some(path) = std::env::var_os("PASSLOCKER_TEST_CSV") {
             self.preview_csv(path.into(), window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vault_core::{
+        VaultData,
+        import::OtpTarget,
+        otp::{self, OtpImport},
+    };
+
+    use super::OtpPreview;
+
+    fn found(links: &[&str]) -> Vec<OtpImport> {
+        links.iter().map(|link| otp::parse(link).unwrap()).collect()
+    }
+
+    #[test]
+    fn only_chosen_codes_are_imported() {
+        let data = VaultData::default();
+        let mut preview = OtpPreview::default();
+        let links = [
+            "otpauth://totp/GitHub:anna?secret=JBSWY3DPEHPK3PXP",
+            "otpauth://totp/Copy:anna?secret=JBSWY3DPEHPK3PXP",
+            "otpauth://totp/Shop:ben?secret=GEZDGNBVGY3TQOJQ",
+        ];
+        preview.add(found(&links), Vec::new(), &data);
+        let targets = |preview: &OtpPreview| -> Vec<_> {
+            preview
+                .rows()
+                .into_iter()
+                .map(|(_, target)| target)
+                .collect()
+        };
+        let (new, known) = (Some(OtpTarget::New), Some(OtpTarget::Duplicate));
+        assert_eq!(targets(&preview), [new, known, new]);
+        preview.choose(0, false, &data);
+        assert_eq!(targets(&preview), [None, new, new]);
+        assert_eq!(preview.matched[0].0.issuer, "Copy");
+        preview.add(
+            found(&["otpauth://totp/Mail:anna?secret=MFRGGZDFMZTWQ2LK"]),
+            Vec::new(),
+            &data,
+        );
+        assert_eq!(targets(&preview), [None, new, new, new]);
+        preview.choose(0, true, &data);
+        assert_eq!(targets(&preview), [new, known, new, new]);
     }
 }

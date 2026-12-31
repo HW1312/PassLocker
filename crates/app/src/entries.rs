@@ -124,6 +124,9 @@ pub struct Editor {
     otp_text: Entity<InputState>,
     notes: Entity<TextareaState>,
     otp: Option<OtpConfig>,
+    otp_name: Option<String>,
+    otp_choices: Vec<OtpAccount>,
+    otp_filled: Vec<(Entity<InputState>, String)>,
     pub fields: Vec<FieldEditor>,
     pub files: Vec<Attachment>,
     sources: Vec<Source>,
@@ -174,6 +177,9 @@ impl Editor {
                     .default_value(notes)
             }),
             otp: entry.otp.clone(),
+            otp_name: None,
+            otp_choices: Vec::new(),
+            otp_filled: Vec::new(),
             fields: edit_fields(entry.kind, entry.fields.clone(), window, cx),
             files: entry.files.clone(),
             sources: entry.sources.clone(),
@@ -240,6 +246,9 @@ impl Editor {
     }
 
     fn collect(&self, cx: &App) -> Result<Entry, String> {
+        if !self.otp_choices.is_empty() {
+            return Err("Choose one of the codes first, or cancel the choice.".into());
+        }
         let mut entry = self.collect_without_otp_text(cx);
         let otp_text = read_secret(&self.otp_text, cx);
         if entry.otp.is_none() && !otp_text.expose().trim().is_empty() {
@@ -272,10 +281,37 @@ impl Editor {
         Ok(entry)
     }
 
-    pub fn rescue(self, cx: &App) -> Option<Entry> {
+    fn set_code(&mut self, account: OtpAccount, window: &mut Window, cx: &mut App) {
+        self.otp_name = Some(account.name());
+        self.otp = Some(account.config);
+        self.otp_choices.clear();
+        for (input, value) in [
+            (&self.title, account.issuer),
+            (&self.username, account.account),
+        ] {
+            if value.is_empty() || !input.read(cx).value().is_empty() {
+                continue;
+            }
+            self.otp_filled.push((input.clone(), value.clone()));
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+    }
+
+    fn remove_code(&mut self, window: &mut Window, cx: &mut App) {
+        self.otp = None;
+        self.otp_name = None;
+        for (input, value) in self.otp_filled.drain(..) {
+            if input.read(cx).value().as_ref() == value {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+    }
+
+    pub fn rescue(mut self, cx: &App) -> Option<Entry> {
         if !self.is_dirty(cx) {
             return None;
         }
+        self.otp_choices.clear();
         let mut entry = self
             .collect(cx)
             .unwrap_or_else(|_| self.collect_without_otp_text(cx));
@@ -293,6 +329,16 @@ fn single_otp(import: vault_core::Result<otp::OtpImport>) -> Result<OtpAccount, 
         [] => Err("This does not contain a supported OTP account.".into()),
         _ => Err("This contains several accounts. Use the “Import” page for that.".into()),
     }
+}
+
+fn different_accounts(found: Vec<otp::OtpImport>) -> Vec<OtpAccount> {
+    let mut accounts = Vec::new();
+    for account in found.into_iter().flat_map(|import| import.accounts) {
+        if !accounts.contains(&account) {
+            accounts.push(account);
+        }
+    }
+    accounts
 }
 
 pub enum Picture {
@@ -579,20 +625,11 @@ impl PassLocker {
                 .background_spawn(async move {
                     let bytes = std::fs::read(paths.first().ok_or("No file selected.")?)
                         .map_err(|error| error.to_string())?;
-                    let mut imports =
-                        otp::parse_qr_image(&bytes).map_err(|error| error.to_string())?;
-                    if imports.len() != 1 {
-                        return Err("The image contains more than one QR code.".to_owned());
-                    }
-                    single_otp(Ok(imports.remove(0)))
+                    otp::parse_qr_image(&bytes).map_err(|error| error.to_string())
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                match read {
-                    Ok(account) => this.set_editor_code(account, window, cx),
-                    Err(message) => window.push_notification(Notification::error(message), cx),
-                }
-                cx.notify();
+                this.add_scanned_code(read, window, cx)
             })
             .ok();
         })
@@ -605,43 +642,66 @@ impl PassLocker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let account = found.and_then(|found| {
-            single_otp(Ok(otp::OtpImport {
-                accounts: found
-                    .into_iter()
-                    .flat_map(|import| import.accounts)
-                    .collect(),
-                unsupported: 0,
-                part: None,
-            }))
-        });
-        match account {
-            Ok(account) => self.set_editor_code(account, window, cx),
-            Err(message) => window.push_notification(Notification::error(message), cx),
+        let Some(editor) = self.main().and_then(|main| main.editor.as_mut()) else {
+            return;
+        };
+        let mut problem = None;
+        match found.map(different_accounts) {
+            Ok(mut accounts) if accounts.len() == 1 => {
+                editor.set_code(accounts.remove(0), window, cx);
+            }
+            Ok(accounts) if accounts.is_empty() => {
+                problem = Some("This does not contain a supported OTP account.".to_owned());
+            }
+            Ok(accounts) => editor.otp_choices = accounts,
+            Err(message) => problem = Some(message),
+        }
+        if let Some(problem) = problem {
+            window.push_notification(Notification::error(problem), cx);
         }
         cx.notify();
     }
 
-    fn set_editor_code(
-        &mut self,
-        account: OtpAccount,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(editor) = self.main().and_then(|main| main.editor.as_mut()) else {
-            return;
-        };
-        editor.otp = Some(account.config);
-        for (input, value) in [
-            (&editor.title, account.issuer),
-            (&editor.username, account.account),
-        ] {
-            input.update(cx, |input, cx| {
-                if input.value().is_empty() {
-                    input.set_value(value, window, cx);
-                }
+    fn code_choices(editor: &Editor, cx: &mut Context<Self>) -> Div {
+        let choices = editor
+            .otp_choices
+            .iter()
+            .enumerate()
+            .map(|(index, account)| {
+                Button::new(("otp-choice", index))
+                    .outline()
+                    .max_w_full()
+                    .label(account.name())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(editor) = this.main().and_then(|main| main.editor.as_mut())
+                            && let Some(account) = editor.otp_choices.get(index).cloned()
+                        {
+                            editor.set_code(account, window, cx);
+                            cx.notify();
+                        }
+                    }))
             });
-        }
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(hint("One-time code (OTP)", cx))
+            .child("Several codes were found. Which one belongs here?")
+            .child(v_flex().w_full().gap_2().items_start().children(choices))
+            .child(
+                row().child(
+                    Button::new("cancel-otp-choice")
+                        .ghost()
+                        .small()
+                        .label("Cancel the choice")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(editor) = this.main().and_then(|main| main.editor.as_mut())
+                            {
+                                editor.otp_choices.clear();
+                                cx.notify();
+                            }
+                        })),
+                ),
+            )
     }
 
     fn toggle_favorite(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1727,21 +1787,27 @@ impl PassLocker {
                 .justify_between()
                 .child(
                     v_flex()
+                        .min_w_0()
                         .child(hint("One-time code (OTP)", cx))
-                        .child("Set up"),
+                        .child(match &editor.otp_name {
+                            Some(name) => format!("Set up: {name}"),
+                            None => "Set up".into(),
+                        }),
                 )
                 .child(
                     Button::new("remove-otp")
                         .outline()
                         .label("Remove")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(editor) = this.main().and_then(|main| main.editor.as_mut())
                             {
-                                editor.otp = None;
+                                editor.remove_code(window, cx);
                                 cx.notify();
                             }
                         })),
                 )
+        } else if !editor.otp_choices.is_empty() {
+            Self::code_choices(editor, cx)
         } else {
             v_flex()
                 .w_full()
