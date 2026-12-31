@@ -29,9 +29,9 @@ Written in Rust, with a user interface built on
 
 | Passwords | Authenticator |
 | --- | --- |
-| ![Password cards with website icons, favorites first](docs/images/passwords.png) | ![One-time codes with the time left](docs/images/authenticator.png) |
+| ![Passwords in a list, favorites first, with the details beside it](docs/images/passwords.png) | ![One-time codes with a bar for the time left](docs/images/authenticator.png) |
 | **Secrets** | **Generator** |
-| ![API keys and server logins in groups](docs/images/secrets.png) | ![Generator for passwords and passphrases](docs/images/generator.png) |
+| ![API keys and server logins in groups, with the fields of a database](docs/images/secrets.png) | ![Generator for passwords and passphrases](docs/images/generator.png) |
 | **Password check** | **Cards in the browser** |
 | ![Passwords that are easy to guess or used more than once](docs/images/check.png) | ![Picking a payment card right in the card number field](docs/images/card.png) |
 
