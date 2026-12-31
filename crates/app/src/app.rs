@@ -33,7 +33,7 @@ use crate::{
     gate::{BackupPicker, NewPassword, Setup, ShowRecoveryKey, Unlock, on_enter},
     generator_page::GeneratorState,
     import_page::ImportState,
-    navigation::{self, Navigation},
+    navigation::{self, Navigation, Sort},
     platform::{self, ClipboardTicket},
     quick::{QuickSearch, Shortcut},
     removal::Removal,
@@ -46,7 +46,15 @@ use crate::{
 
 actions!(
     passlocker,
-    [LockNow, FocusSearch, SearchAll, NewEntry, CloseModal]
+    [
+        LockNow,
+        FocusSearch,
+        SearchAll,
+        NewEntry,
+        CloseModal,
+        Previous,
+        Next
+    ]
 );
 
 #[derive(Clone, PartialEq, Action)]
@@ -87,8 +95,12 @@ pub struct Main {
     pub source: Option<Source>,
     pub group: Option<String>,
     pub search: Entity<InputState>,
+    pub sort: Sort,
     pub list_scroll: VirtualListScrollHandle,
+    pub code_scroll: ScrollHandle,
     pub selected: Option<EntryId>,
+    pub place: usize,
+    pub shows_beside: bool,
     pub revealed: Option<(EntryId, usize)>,
     pub shows_old_passwords: bool,
     pub editor: Option<Editor>,
@@ -129,6 +141,7 @@ pub struct PassLocker {
     pub focus: FocusHandle,
     tray: Option<Tray>,
     _ticker: Task<()>,
+    _focus_lost: Subscription,
 }
 
 impl PassLocker {
@@ -191,8 +204,9 @@ impl PassLocker {
             focus: cx.focus_handle(),
             tray,
             _ticker: ticker,
+            _focus_lost: cx.on_focus_lost(window, Self::take_focus),
         };
-        this.load_navigation();
+        this.load_navigation(cx);
         match screen {
             Some(screen) => this.screen = screen,
             None => this.show_gate(window, cx),
@@ -201,6 +215,12 @@ impl PassLocker {
         this.shortcut = this.saved_shortcut();
         this.shortcut_taken = !this.listen_for(this.shortcut);
         this
+    }
+
+    fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.has_active_dialog(cx) {
+            window.focus(&self.focus, cx);
+        }
     }
 
     fn add_tray(directory: &Path, window: &Window, cx: &mut Context<Self>) -> Option<Tray> {
@@ -328,7 +348,10 @@ impl PassLocker {
             },
             source: None,
             group: None,
+            code_scroll: ScrollHandle::new(),
             selected: None,
+            place: 0,
+            shows_beside: false,
             revealed: None,
             shows_old_passwords: false,
             removal: None,
@@ -339,6 +362,7 @@ impl PassLocker {
             import: ImportState::default(),
             settings: SettingsState::new(window, cx),
             search,
+            sort: self.navigation.sort,
             list_scroll: VirtualListScrollHandle::new(),
             icons: Icons::new(),
             icon_hosts: HashSet::new(),
@@ -675,7 +699,9 @@ impl PassLocker {
                 main.group = group.clone();
                 main.selection = None;
                 main.selected = None;
+                main.place = 0;
                 main.revealed = None;
+                main.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 main.search
                     .update(cx, |search, cx| search.set_value("", window, cx));
                 cx.notify();
@@ -688,6 +714,7 @@ impl Render for PassLocker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.move_download(window, cx);
         navigation::fit(window);
+        self.settle_selection(window, cx);
         let content = match &self.screen {
             Screen::Main(main) => {
                 let page = match main.section {
@@ -759,6 +786,10 @@ impl Render for PassLocker {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewEntry, window, cx| this.new_entry(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Previous, window, cx| this.move_selection(-1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Next, window, cx| this.move_selection(1, window, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if let Some(main) = this.main()
                     && matches!(

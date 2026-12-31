@@ -26,7 +26,7 @@ use crate::{
     browsers::{self, ExportWatch},
     panels::{pair, rows, section, setting, step, wide_page},
     platform, scan,
-    widgets::{hint, row},
+    widgets::{hint, page_title, row},
 };
 
 #[derive(Default)]
@@ -541,7 +541,7 @@ impl PassLocker {
         );
         wide_page(
             "import",
-            None,
+            Some(row().child(page_title("Import"))),
             v_flex()
                 .w_full()
                 .gap_4()

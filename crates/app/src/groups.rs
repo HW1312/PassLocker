@@ -16,7 +16,7 @@ use vault_core::{Entry, EntryId, unix_now};
 
 use crate::{
     app::{Main, PassLocker, Section},
-    entries::{CARD_GAP, Editor, PAGE_PADDING},
+    entries::Editor,
     navigation::group_icon,
     widgets::{choice, labeled, text_input},
 };
@@ -71,10 +71,10 @@ pub enum GridRow {
 }
 
 impl GridRow {
-    pub fn height(&self, card: Pixels) -> Pixels {
+    pub fn height(&self, cards: Pixels) -> Pixels {
         match self {
             Self::Title(..) | Self::Heading(_) => HEADING_HEIGHT,
-            Self::Cards(_) => card + CARD_GAP,
+            Self::Cards(_) => cards,
         }
     }
 }
@@ -121,12 +121,12 @@ impl Main {
     }
 }
 
-pub fn title_row(icon: IconName, title: &'static str, cx: &App) -> AnyElement {
+pub fn title_row(icon: IconName, title: &'static str, padding: Pixels, cx: &App) -> AnyElement {
     h_flex()
         .w_full()
         .h(HEADING_HEIGHT)
         .pb_2()
-        .px(PAGE_PADDING)
+        .px(padding)
         .gap_2()
         .child(
             Icon::new(icon)
@@ -138,7 +138,13 @@ pub fn title_row(icon: IconName, title: &'static str, cx: &App) -> AnyElement {
 }
 
 impl PassLocker {
-    pub fn group_heading(&self, main: &Main, place: &Place, cx: &Context<Self>) -> AnyElement {
+    pub fn group_heading(
+        &self,
+        main: &Main,
+        place: &Place,
+        padding: Pixels,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let inside = main.group.is_some();
         let name = match (inside, place.group.is_empty(), place.environment.is_empty()) {
@@ -174,7 +180,7 @@ impl PassLocker {
             .w_full()
             .h(HEADING_HEIGHT)
             .pb_2()
-            .px(PAGE_PADDING)
+            .px(padding)
             .gap_2()
             .child(if inside || place.group.is_empty() {
                 title.into_any_element()

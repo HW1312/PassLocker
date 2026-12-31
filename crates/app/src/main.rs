@@ -8,6 +8,7 @@ mod check_page;
 mod dial;
 mod drag;
 mod entries;
+mod entry_menu;
 mod extension;
 mod favicons;
 mod files;
@@ -19,6 +20,7 @@ mod http;
 mod import_page;
 mod installer;
 mod key;
+mod list_page;
 mod motion;
 mod navigation;
 mod panels;
@@ -52,7 +54,10 @@ use gpui_kit::{
     *,
 };
 
-use app::{CloseModal, FocusSearch, GoTo, LockNow, NewEntry, PassLocker, SearchAll, Section};
+use app::{
+    CloseModal, FocusSearch, GoTo, LockNow, NewEntry, Next, PassLocker, Previous, SearchAll,
+    Section,
+};
 use extension::Interrupted;
 use setup_window::{Job, SetupWindow};
 
@@ -189,6 +194,10 @@ fn main() -> ExitCode {
                 KeyBinding::new("ctrl-6", GoTo(Section::Import), None),
                 KeyBinding::new("ctrl-7", GoTo(Section::Trash), None),
                 KeyBinding::new("ctrl-,", GoTo(Section::Settings), None),
+                KeyBinding::new("up", Previous, Some("PassLocker")),
+                KeyBinding::new("down", Next, Some("PassLocker")),
+                KeyBinding::new("up", Previous, Some("PassLocker > Input")),
+                KeyBinding::new("down", Next, Some("PassLocker > Input")),
                 KeyBinding::new("escape", CloseModal, Some("PassLocker")),
             ]);
             cx.on_window_closed(|cx, _| {

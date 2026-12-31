@@ -227,7 +227,8 @@ in `backups`. The format is described in [docs/FORMAT.md](docs/FORMAT.md). If yo
 allow screenshots, an empty file named `screenshots-allowed` appears there, so
 that the unlock screen knows about it before the vault is open. For the same
 reason, `quick-search` holds the shortcut if you change it.
-`sidebar` remembers how wide the sidebar is and which lists are closed.
+`view` remembers how wide the sidebar is, which lists are closed, the order of
+the entries and the design you chose.
 
 ## Security issues
 

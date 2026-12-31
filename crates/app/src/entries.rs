@@ -1,4 +1,4 @@
-use std::{rc::Rc, sync::Arc};
+use std::{cmp::Reverse, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     assets::IconName,
@@ -7,6 +7,7 @@ use gpui_kit::{
         button::{Button, ButtonVariant, ButtonVariants},
         h_flex,
         input::{Input, InputState, Textarea, TextareaState},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
         notification::Notification,
         progress::ProgressCircle,
         scroll::ScrollableElement,
@@ -25,15 +26,18 @@ use vault_core::{
 use crate::{
     app::{Main, PassLocker, Screen, Section},
     browsers, drag,
+    entry_menu::entry_menu,
     files::size_label,
     groups::{GridRow, Place, title_row},
-    navigation,
+    list_page::{Listed, spaced_code},
+    navigation::{self, Design, Sort, group_icon},
+    panels::{rows, search_field},
     removal::{ClosingRow, RemovalNow},
     scan,
     secrets::{FieldEditor, edit_fields, kind_tile, line_count, read_fields},
     selection,
     widgets::{
-        card, choice, empty_state, heading, hint, labeled, letter_tile, read_secret, row,
+        card, choice, empty_state, hint, labeled, letter_tile, page_title, read_secret, row,
         text_input,
     },
 };
@@ -44,6 +48,7 @@ pub const CARD_GAP: Pixels = px(12.);
 pub const CARD_HEIGHT: Pixels = px(130.);
 pub const HIDDEN: &str = "••••••••••••";
 const OLD_PASSWORDS: usize = 1000;
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 pub fn columns(window: &Window, narrowest: Pixels) -> (usize, Pixels) {
     let available = window.viewport_size().width - navigation::width() - PAGE_PADDING * 2.;
@@ -54,11 +59,11 @@ pub fn columns(window: &Window, narrowest: Pixels) -> (usize, Pixels) {
     (count as usize, width.floor())
 }
 
-fn username(entry: &Entry) -> Option<Secret> {
+pub fn username(entry: &Entry) -> Option<Secret> {
     Some(Secret::new(entry.username.as_str()))
 }
 
-fn password(entry: &Entry) -> Option<Secret> {
+pub fn password(entry: &Entry) -> Option<Secret> {
     Some(entry.password.clone())
 }
 
@@ -385,17 +390,44 @@ impl Main {
             .search(&query, self.section == Section::Trash);
         if let Some(source) = &self.source {
             entries.retain(|entry| entry.is_from(source));
+            self.sort(&mut entries);
         } else if self.section == Section::Passwords {
             entries.retain(|entry| is_password(entry));
+            self.sort(&mut entries);
         } else if self.section == Section::Secrets {
             entries.retain(|entry| {
                 entry.is_secret() && self.group.as_ref().is_none_or(|name| entry.group == *name)
             });
+            self.sort(&mut entries);
             entries.sort_by_cached_key(|entry| Place::of(entry).sort_key());
         } else if self.section == Section::Authenticator {
             entries.retain(|entry| entry.otp.is_some());
+        } else if self.section == Section::Trash {
+            entries.sort_by_key(|entry| Reverse(entry.deleted_at));
         }
         entries
+    }
+
+    fn sort(&self, entries: &mut [&Entry]) {
+        match self.sort {
+            Sort::Name => {}
+            Sort::Changed => {
+                entries.sort_by_key(|entry| (!entry.favorite, Reverse(entry.updated_at)));
+            }
+            Sort::Added => {
+                entries.sort_by_key(|entry| (!entry.favorite, Reverse(entry.created_at)));
+            }
+        }
+    }
+
+    fn hits(&self, section: Section, cx: &App) -> usize {
+        let query = self.search.read(cx).value();
+        let wanted = match section {
+            Section::Secrets => Entry::is_secret,
+            _ => is_password,
+        };
+        let found = self.vault.data.search(&query, false);
+        found.into_iter().filter(|entry| wanted(entry)).count()
     }
 
     pub fn shows_otp(&self) -> bool {
@@ -447,6 +479,23 @@ impl PassLocker {
         });
     }
 
+    pub fn save_password(&mut self, password: Secret, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_editor(window, cx, move |this, window, cx| {
+            let Ok(mut entry) = Entry::new("", unix_now()) else {
+                return;
+            };
+            entry.password = password.clone();
+            let editor = Editor::new(entry, true, false, window, cx);
+            if let Some(main) = this.main() {
+                main.section = Section::Passwords;
+                main.source = None;
+                main.selected = None;
+                main.editor = Some(editor);
+                cx.notify();
+            }
+        });
+    }
+
     pub fn save_generated(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_editor(window, cx, move |this, window, cx| {
             let Some(main) = this.main() else { return };
@@ -490,7 +539,7 @@ impl PassLocker {
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(main) = self.main()
             && main.editor.is_none()
-            && main.selected.is_none()
+            && (main.selected.is_none() || main.shows_beside)
             && !main.settings.is_open()
             && main.selection.take().is_some()
         {
@@ -508,7 +557,7 @@ impl PassLocker {
         });
     }
 
-    fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self
             .main()
             .and_then(|main| main.vault.data.get(main.selected?).cloned())
@@ -588,7 +637,7 @@ impl PassLocker {
             && let Some(main) = self.main()
         {
             let is_new = main.editor.take().is_some_and(|editor| editor.is_new);
-            main.selected = (!is_new).then_some(id);
+            main.selected = (!is_new || main.shows_beside).then_some(id);
             main.revealed = None;
             if main.group.is_some() {
                 main.group = main
@@ -607,6 +656,9 @@ impl PassLocker {
             }
             if main.source.is_none() && main.section != Section::Authenticator {
                 main.section = section;
+            }
+            if is_new && main.shows_beside {
+                self.scroll_to_selected(cx);
             }
         }
     }
@@ -705,14 +757,14 @@ impl PassLocker {
             )
     }
 
-    fn toggle_favorite(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_favorite(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
         let is_favorite = |main: &mut Main| Some(main.vault.data.get(id)?.favorite);
         if let Some(favorite) = self.main().and_then(is_favorite) {
             self.commit(window, cx, |vault| vault.data.set_favorite(id, !favorite));
         }
     }
 
-    fn trash_entry(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn trash_entry(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .commit(window, cx, |vault| vault.data.move_to_trash(id, unix_now()))
             .is_some()
@@ -723,7 +775,34 @@ impl PassLocker {
                     main.source = None;
                 }
             }
-            window.push_notification(Notification::info("Moved to trash."), cx);
+            let this = cx.weak_entity();
+            let undo =
+                move |_: &mut Notification, _: &mut Window, cx: &mut Context<Notification>| {
+                    let this = this.clone();
+                    Button::new("undo-trash")
+                        .small()
+                        .label("Undo")
+                        .on_click(cx.listener(move |note, _, window, cx| {
+                            this.update(cx, |this, cx| {
+                                this.commit(window, cx, |vault| vault.data.restore_from_trash(id));
+                            })
+                            .ok();
+                            note.dismiss(window, cx);
+                        }))
+                };
+            window.push_notification(
+                Notification::info("Moved to trash.")
+                    .action(undo)
+                    .autohide(true),
+                cx,
+            );
+        }
+    }
+
+    pub fn restore(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+        let restored = self.commit(window, cx, |vault| vault.data.restore_from_trash(id));
+        if restored.is_some() {
+            window.push_notification(Notification::success("Restored."), cx);
         }
     }
 
@@ -744,7 +823,7 @@ impl PassLocker {
         }
     }
 
-    fn purge_entry(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn purge_entry(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(title) = self
             .main()
             .and_then(|main| Some(main.vault.data.get(id)?.title.clone()))
@@ -773,7 +852,7 @@ impl PassLocker {
         });
     }
 
-    fn copy_field(
+    pub fn copy_field(
         &mut self,
         id: EntryId,
         what: &str,
@@ -837,44 +916,50 @@ impl PassLocker {
         let title = match &main.source {
             _ if in_trash => "Trash".to_owned(),
             _ if in_secrets => main.group.clone().unwrap_or_else(|| "Secrets".to_owned()),
-            Some(source) => format!("{} – {}", source.browser, source.name),
+            Some(source) => source.name.clone(),
             None => "Passwords".to_owned(),
         };
+        let icon = match (&main.source, &main.group) {
+            (Some(source), _) => Some(browsers::icon(&self.browsers, &source.browser, cx)),
+            (None, Some(group)) => Some(group_icon(main, group, cx)),
+            (None, None) => None,
+        };
+        if navigation::design() == Design::New {
+            let listed = Listed {
+                entries,
+                count,
+                title,
+                icon,
+                removal,
+            };
+            return self.list_page(main, listed, window, cx);
+        }
         let header = row()
             .w_full()
             .gap_3()
             .px(PAGE_PADDING)
             .pt(PAGE_TOP)
             .pb_4()
-            .child(heading(title).min_w_0().truncate())
+            .children(icon)
+            .child(page_title(title.clone()).min_w_0().truncate())
             .child(hint(count.to_string(), cx))
             .when(is_empty, |header| {
                 header.opacity(removal.map_or(1., |now| 1. - now.closed()))
             })
-            .children(main.group.as_ref().map(|_| {
-                Button::new("rename-group")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Pencil)
-                    .accessibility_label("Rename group")
-                    .tooltip("Rename group")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(group) = this.main().and_then(|main| main.group.clone()) {
-                            this.rename_group(group, window, cx);
-                        }
-                    }))
-            }))
+            .children(self.rename_button(main, cx))
             .child(div().flex_1())
-            .child(
-                div().w(navigation::search_width(window)).flex_none().child(
-                    Input::new(&main.search)
-                        .id("search")
-                        .aria_label("Search")
-                        .prefix(IconName::Search)
-                        .cleanable(true),
-                ),
-            )
+            .child(search_field(main, window, cx))
+            .when(!in_trash, |header| header.child(self.sort_button(cx)))
             .child(self.select_button(main, cx))
+            .when(in_trash, |header| {
+                header.child(
+                    Button::new("empty-trash")
+                        .outline()
+                        .icon(IconName::Trash)
+                        .label("Empty trash")
+                        .on_click(cx.listener(|this, _, window, cx| this.empty_trash(window, cx))),
+                )
+            })
             .when(!in_trash, |header| {
                 header.child(
                     Button::new("new-entry")
@@ -896,7 +981,7 @@ impl PassLocker {
         let rows = main.grid_rows(&entries, columns, is_searching);
         let mut sizes: Vec<_> = rows
             .iter()
-            .map(|row| size(px(0.), row.height(CARD_HEIGHT)))
+            .map(|row| size(px(0.), row.height(CARD_HEIGHT + CARD_GAP)))
             .collect();
         if let (Some(removal), Some(last)) = (removal, sizes.last_mut()) {
             last.height = removal.last_row(entries.len(), columns, last.height);
@@ -912,8 +997,10 @@ impl PassLocker {
                 range
                     .filter_map(|index| Some((index, rows.get(index)?)))
                     .map(|(index, row)| match row {
-                        GridRow::Title(icon, title) => title_row(*icon, title, cx),
-                        GridRow::Heading(place) => this.group_heading(main, place, cx),
+                        GridRow::Title(icon, title) => title_row(*icon, title, PAGE_PADDING, cx),
+                        GridRow::Heading(place) => {
+                            this.group_heading(main, place, PAGE_PADDING, cx)
+                        }
                         GridRow::Cards(ids) if let Some(removal) = removal => {
                             let next = match rows.get(index + 1) {
                                 Some(GridRow::Cards(ids)) => ids.first().copied(),
@@ -950,13 +1037,111 @@ impl PassLocker {
             .child(header)
             .children(self.selection_bar(main, cx))
             .child(div().flex_1().min_h_0().w_full().child(if nothing_found {
-                hint("Nothing found.", cx)
-                    .px(PAGE_PADDING)
-                    .into_any_element()
+                self.nothing_found(main, &title, cx).into_any_element()
             } else {
                 grid.into_any_element()
             }))
             .into_any_element()
+    }
+
+    pub fn rename_button(&self, main: &Main, cx: &mut Context<Self>) -> Option<Button> {
+        let group = main.group.clone()?;
+        Some(
+            Button::new("rename-group")
+                .ghost()
+                .small()
+                .icon(IconName::Pencil)
+                .accessibility_label("Rename group")
+                .tooltip("Rename group")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.rename_group(group.clone(), window, cx)
+                })),
+        )
+    }
+
+    pub fn sort_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = self.navigation.sort;
+        let this = cx.weak_entity();
+        Button::new("sort")
+            .outline()
+            .icon(IconName::ArrowDownWideNarrow)
+            .accessibility_label("Sort")
+            .tooltip(format!("Sorted by: {}", in_sentence(current.label())))
+            .dropdown_menu(move |menu, _, _| {
+                Sort::ALL.into_iter().fold(menu, |menu, sort| {
+                    let this = this.clone();
+                    menu.item(
+                        PopupMenuItem::new(sort.label())
+                            .checked(sort == current)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |this, cx| this.set_sort(sort, cx)).ok();
+                            }),
+                    )
+                })
+            })
+    }
+
+    pub fn nothing_found(&self, main: &Main, place: &str, cx: &mut Context<Self>) -> Div {
+        let query = main.search.read(cx).value();
+        let query = query.trim();
+        let clear = Button::new("clear-search")
+            .outline()
+            .label("Clear search")
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(main) = this.main() {
+                    main.search
+                        .update(cx, |search, cx| search.set_value("", window, cx));
+                    cx.notify();
+                }
+            }));
+        let places = [
+            (Section::Passwords, "Passwords"),
+            (Section::Secrets, "Secrets"),
+        ];
+        let elsewhere = places.into_iter().filter_map(|(section, name)| {
+            let is_here = main.section == section && main.source.is_none() && main.group.is_none();
+            let hits = main.hits(section, cx);
+            (!is_here && hits > 0).then(|| {
+                Button::new(SharedString::from(format!("look-in-{name}")))
+                    .outline()
+                    .label(format!("{hits} in {name}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(main) = this.main() {
+                            main.section = section;
+                            main.source = None;
+                            main.group = None;
+                            main.selection = None;
+                            cx.notify();
+                        }
+                    }))
+            })
+        });
+        let elsewhere: Vec<Button> = elsewhere.collect();
+        centered(
+            v_flex()
+                .items_center()
+                .gap_4()
+                .child(
+                    div().child(
+                        empty_state(
+                            IconName::Search,
+                            "Nothing found",
+                            if query.is_empty() {
+                                format!("There is nothing in “{place}”.")
+                            } else {
+                                format!("“{query}” is not in “{place}”.")
+                            },
+                            cx,
+                        )
+                        .p_0(),
+                    ),
+                )
+                .child(
+                    row()
+                        .children(elsewhere)
+                        .when(!query.is_empty(), |row| row.child(clear)),
+                ),
+        )
     }
 
     pub fn entry_card(
@@ -974,7 +1159,7 @@ impl PassLocker {
             Button::new(SharedString::from(format!("{name}-{label}-{key}")))
                 .ghost()
                 .small()
-                .icon(icon)
+                .icon(Icon::new(icon).text_color(theme.muted_foreground))
                 .accessibility_label(format!("{verb} {label}: {}", entry.title))
                 .tooltip(format!("{verb} {}", in_sentence(label)))
         };
@@ -1043,6 +1228,9 @@ impl PassLocker {
                         vec![copy(field.label.clone(), Box::new(field_value(index)))],
                     )
                 }
+                (None, Some((_, field))) if field.label == entry.kind.label() => {
+                    note(&format!("Changed {}", day(entry.updated_at)))
+                }
                 (None, Some((_, field))) => note(&field.label),
                 (None, None) => note(""),
             };
@@ -1097,6 +1285,32 @@ impl PassLocker {
                     this.trash_entry(id, window, cx);
                 }
             }));
+        let link = entry.websites().find_map(|url| web_link(url));
+        let open = link.filter(|_| !in_trash).map(|link| {
+            Button::new(SharedString::from(format!("card-open-{key}")))
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::ExternalLink).text_color(theme.muted_foreground))
+                .accessibility_label(format!("Open the website of {}", entry.title))
+                .tooltip("Open website")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&link);
+                })
+        });
+        let restore = in_trash.then(|| {
+            Button::new(SharedString::from(format!("card-restore-{key}")))
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::Undo2).text_color(theme.muted_foreground))
+                .accessibility_label(format!("Restore {}", entry.title))
+                .tooltip("Restore")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.restore(id, window, cx);
+                }))
+        });
+        let group = SharedString::from(format!("card-{key}"));
         let subtitle = if entry.is_secret() {
             entry.kind.label().to_owned()
         } else {
@@ -1106,9 +1320,33 @@ impl PassLocker {
             .selection
             .as_ref()
             .map(|selection| selection.contains(id));
-        let corner = match chosen {
-            Some(chosen) => selection::mark(chosen, cx).into_any_element(),
-            None => delete.into_any_element(),
+        let (corner, second) = match (chosen, entry.deleted_at) {
+            (_, Some(deleted)) => {
+                let when = format!("Deleted {}", days_ago(deleted, unix_now()));
+                let actions = match chosen {
+                    Some(_) => vec![],
+                    None => restore.into_iter().chain([delete]).collect(),
+                };
+                let mark = chosen.map(|chosen| selection::mark(chosen, cx).into_any_element());
+                (mark, line(hint(when, cx).into_any_element(), actions))
+            }
+            (Some(chosen), None) => (Some(selection::mark(chosen, cx).into_any_element()), second),
+            (None, None) => (
+                Some(
+                    h_flex()
+                        .absolute()
+                        .top(px(7.))
+                        .right(px(7.))
+                        .rounded_md()
+                        .bg(theme.list_hover)
+                        .invisible()
+                        .group_hover(group.clone(), |corner| corner.visible())
+                        .children(open)
+                        .child(delete)
+                        .into_any_element(),
+                ),
+                second,
+            ),
         };
         v_flex()
             .id(SharedString::from(format!("entry-{key}")))
@@ -1118,6 +1356,8 @@ impl PassLocker {
             .on_mouse_down(MouseButton::Left, |event, window, _| {
                 drag::press(event, window)
             })
+            .group(group)
+            .relative()
             .w(width)
             .h(CARD_HEIGHT)
             .flex_none()
@@ -1150,11 +1390,12 @@ impl PassLocker {
                                 names.child(hint(subtitle, cx).text_xs().w_full().truncate())
                             }),
                     )
-                    .child(corner),
+                    .children(corner),
             )
             .child(first)
             .child(second)
             .on_click(cx.listener(move |this, event, _, cx| this.click_entry(id, event, cx)))
+            .context_menu(entry_menu(cx.weak_entity(), entry))
     }
 
     fn toggle_revealed(&mut self, id: EntryId, field: usize, cx: &mut Context<Self>) {
@@ -1196,19 +1437,22 @@ impl PassLocker {
                 content.into_any_element(),
                 Some(footer(button)),
             )
+        } else if main.shows_beside {
+            return None;
         } else {
             let entry = main.vault.data.get(main.selected?)?;
-            (
-                entry.title.clone().into(),
-                v_flex()
+            let content = match navigation::design() {
+                Design::New => self.roomy_detail(main, entry, cx).pt_8(),
+                Design::Classic => v_flex()
                     .w_full()
                     .gap_4()
-                    .px_6()
                     .pt_3()
-                    .pb_6()
                     .child(self.detail_title(main, entry, cx).mr_7())
-                    .child(self.detail(main, entry, cx))
-                    .into_any_element(),
+                    .child(self.detail(main, entry, cx)),
+            };
+            (
+                entry.title.clone().into(),
+                content.px_6().pb_6().into_any_element(),
                 None,
             )
         };
@@ -1267,10 +1511,13 @@ impl PassLocker {
         )
     }
 
-    fn detail_title(&self, main: &Main, entry: &Entry, cx: &mut Context<Self>) -> Div {
+    pub fn detail_title(&self, main: &Main, entry: &Entry, cx: &mut Context<Self>) -> Div {
         let id = entry.id;
+        let is_new = navigation::design() == Design::New;
         let actions =
-            if entry.deleted_at.is_some() {
+            if entry.deleted_at.is_some() && is_new {
+                row()
+            } else if entry.deleted_at.is_some() {
                 row()
                     .child(
                         Button::new("restore")
@@ -1333,11 +1580,16 @@ impl PassLocker {
         row()
             .gap_3()
             .child(self.entry_icon(main, entry, cx))
-            .child(heading(entry.title.clone()).min_w_0().flex_1().truncate())
+            .child(
+                page_title(entry.title.clone())
+                    .min_w_0()
+                    .flex_1()
+                    .truncate(),
+            )
             .child(actions.flex_none())
     }
 
-    fn detail(&self, main: &Main, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn detail(&self, main: &Main, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement {
         let entry_id = entry.id;
         let revealed = main.revealed == Some((entry_id, 0));
         let copy = |id: &'static str, what: &'static str, read: fn(&Entry) -> Option<Secret>| {
@@ -1371,13 +1623,14 @@ impl PassLocker {
                 .into_any_element()
         };
 
-        let mut fields = card(cx);
+        let is_new = navigation::design() == Design::New;
+        let mut fields: Vec<Div> = Vec::new();
         let place = Place::of(entry).label();
         if !place.is_empty() {
-            fields = fields.child(field("Group".into(), text(&place), vec![]));
+            fields.push(field("Group".into(), text(&place), vec![]));
         }
         if !entry.username.is_empty() {
-            fields = fields.child(field(
+            fields.push(field(
                 "Username".into(),
                 text(&entry.username),
                 vec![copy("copy-username", "Username", username).into_any_element()],
@@ -1406,7 +1659,7 @@ impl PassLocker {
                     "Show password"
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_revealed(entry_id, 0, cx)));
-            fields = fields.child(field(
+            fields.push(field(
                 "Password".into(),
                 shown,
                 vec![
@@ -1414,6 +1667,18 @@ impl PassLocker {
                     copy("copy-password", "Password", password).into_any_element(),
                 ],
             ));
+        }
+        for remark in main.check.remarks(entry_id) {
+            fields.push(
+                row()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size_4()
+                            .flex_none()
+                            .text_color(cx.theme().warning),
+                    )
+                    .child(hint(remark, cx)),
+            );
         }
         if !entry.old_passwords.is_empty() {
             let shown = main.shows_old_passwords;
@@ -1435,7 +1700,7 @@ impl PassLocker {
                     }
                 }));
             let kept = entry.old_passwords.len();
-            fields = fields.child(field(
+            fields.push(field(
                 "Previous passwords".into(),
                 text(&format!("{kept} kept")),
                 vec![toggle.into_any_element()],
@@ -1478,13 +1743,13 @@ impl PassLocker {
                     let read = old_password(index);
                     this.copy_field(entry_id, "Previous password", read, window, cx)
                 }));
-            fields = fields.child(
+            fields.push(
                 field(
                     format!("Used until {}", day(old.replaced_at)).into(),
                     value,
                     vec![toggle.into_any_element(), copy.into_any_element()],
                 )
-                .pl_4(),
+                .when(!is_new, |old| old.pl_4()),
             );
         }
         for (index, item) in entry.fields.iter().enumerate() {
@@ -1530,23 +1795,17 @@ impl PassLocker {
                         }))
                         .into_any_element()
                 });
-            fields = fields.child(field(
+            fields.push(field(
                 item.label.clone().into(),
                 value,
                 toggle.into_iter().chain([copy]).collect(),
             ));
         }
-        if let Some(config) = &entry.otp {
+        if let Some(config) = entry.otp.as_ref().filter(|_| !is_new) {
             let now = unix_now();
             let left = config.seconds_left(now);
-            let code = config.code_at(now).map_or_else(
-                |error| error.to_string(),
-                |code| {
-                    let (head, tail) = code.expose().split_at(code.expose().len() / 2);
-                    format!("{head} {tail}")
-                },
-            );
-            fields = fields.child(field(
+            let code = spaced_code(config, now);
+            fields.push(field(
                 "One-time code".into(),
                 div()
                     .text_2xl()
@@ -1573,7 +1832,7 @@ impl PassLocker {
         }
         for (index, url) in entry.websites().enumerate() {
             let target = web_link(url);
-            fields = fields.child(field(
+            fields.push(field(
                 "Website".into(),
                 text(url),
                 vec![
@@ -1593,7 +1852,7 @@ impl PassLocker {
             ));
         }
         if !entry.notes.is_empty() {
-            fields = fields.child(field(
+            fields.push(field(
                 "Note".into(),
                 div()
                     .w_full()
@@ -1604,7 +1863,7 @@ impl PassLocker {
         }
 
         for (index, file) in entry.files.iter().enumerate() {
-            fields = fields.child(field(
+            fields.push(field(
                 format!("File, {}", size_label(file.size())).into(),
                 text(&file.name),
                 vec![
@@ -1633,14 +1892,34 @@ impl PassLocker {
                             .child(format!("{} – {}", source.browser, source.name)),
                     )
             });
-            fields = fields.child(field(
+            fields.push(field(
                 "Browser profile".into(),
                 v_flex().w_full().children(sources).into_any_element(),
                 vec![],
             ));
         }
 
-        fields
+        if fields.is_empty() {
+            fields.push(div().child(hint(
+                "Nothing filled in yet. Choose Edit to add something.",
+                cx,
+            )));
+        }
+        let (added, changed) = (day(entry.created_at), day(entry.updated_at));
+        let dates = if added == changed {
+            format!("Added {added}")
+        } else {
+            format!("Added {added}, changed {changed}")
+        };
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(if is_new {
+                rows(fields, cx)
+            } else {
+                card(cx).children(fields)
+            })
+            .child(hint(dates, cx).text_xs().px_1())
     }
 
     pub fn known_profiles(&self, main: &Main, chosen: &[Source]) -> Vec<Source> {
@@ -1920,6 +2199,14 @@ impl PassLocker {
     }
 }
 
+pub fn days_ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) / SECONDS_PER_DAY {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        days => format!("{days} days ago"),
+    }
+}
+
 pub fn marked_title(entry: &Entry, cx: &App) -> Div {
     let mark =
         |icon: IconName, color: Hsla| Icon::new(icon).size(px(12.)).flex_none().text_color(color);
@@ -1953,7 +2240,7 @@ pub fn page(id: &'static str) -> impl ParentElement + IntoElement {
     div().id(id).size_full().overflow_y_scrollbar()
 }
 
-fn web_link(url: &str) -> Option<String> {
+pub fn web_link(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
         Some(url.to_owned())
@@ -1966,7 +2253,16 @@ fn web_link(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::web_link;
+    use super::{SECONDS_PER_DAY, days_ago, web_link};
+
+    #[test]
+    fn days_are_counted_in_words() {
+        let now = 40 * SECONDS_PER_DAY;
+        assert_eq!(days_ago(now - 5, now), "today");
+        assert_eq!(days_ago(now + 5, now), "today");
+        assert_eq!(days_ago(now - SECONDS_PER_DAY, now), "yesterday");
+        assert_eq!(days_ago(now - 12 * SECONDS_PER_DAY, now), "12 days ago");
+    }
 
     #[test]
     fn only_web_addresses_can_be_opened() {

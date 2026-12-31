@@ -1,5 +1,7 @@
 use gpui_kit::{component::Theme, *};
 
+use crate::navigation::{self, Design};
+
 struct Palette {
     sidebar: u32,
     list: u32,
@@ -51,6 +53,41 @@ const LIGHT: Palette = Palette {
     hover: 0xE6ECF6,
 };
 
+const NEW_DARK: Palette = Palette {
+    sidebar: 0x090C13,
+    list: 0x10151F,
+    background: 0x181E2B,
+    card: 0x212939,
+    border: 0x2E384C,
+    muted: 0x2A3448,
+    muted_foreground: 0x9BA7BC,
+    foreground: 0xEEF2F9,
+    selected: 0x1F3B6E,
+    hover: 0x283247,
+    ..DARK
+};
+
+const NEW_LIGHT: Palette = Palette {
+    sidebar: 0xE3E9F4,
+    list: 0xF9FBFE,
+    background: 0xEFF3F9,
+    card: 0xFFFFFF,
+    border: 0xD3DCE9,
+    muted: 0xE4EAF4,
+    muted_foreground: 0x55627A,
+    hover: 0xE8EEF8,
+    ..LIGHT
+};
+
+fn palette(is_dark: bool) -> Palette {
+    match (navigation::design(), is_dark) {
+        (Design::New, true) => NEW_DARK,
+        (Design::New, false) => NEW_LIGHT,
+        (Design::Classic, true) => DARK,
+        (Design::Classic, false) => LIGHT,
+    }
+}
+
 pub fn apply(cx: &mut App) {
     Theme::sync_system_appearance(None, cx);
     #[cfg(feature = "ui-driver")]
@@ -58,7 +95,7 @@ pub fn apply(cx: &mut App) {
         Theme::change(gpui_kit::component::ThemeMode::Light, None, cx);
     }
     Theme::update(cx, |theme| {
-        let palette = if theme.is_dark() { DARK } else { LIGHT };
+        let palette = palette(theme.is_dark());
         let color = |hex: u32| Hsla::from(rgb(hex));
         let white = color(0xFFFFFF);
         theme.focus_ring = false;

@@ -19,6 +19,7 @@ use crate::{
     app::{Main, PassLocker, SearchAll, Section},
     browsers,
     groups::Place,
+    theme,
     widgets::wordmark,
 };
 
@@ -26,7 +27,7 @@ const NARROWEST: Pixels = px(184.);
 const USUAL: Pixels = px(216.);
 const WIDEST: Pixels = px(340.);
 const NARROWEST_PAGE: Pixels = px(600.);
-const BESIDE_SEARCH: Pixels = px(420.);
+const BESIDE_SEARCH: Pixels = px(464.);
 const EDGE: Pixels = px(7.);
 const EDGE_OUTSIDE: Pixels = px(5.);
 const PADDING: Pixels = px(8.);
@@ -36,13 +37,15 @@ const DARK_AMBER: Hsla = Hsla {
     l: 0.33,
     a: 1.,
 };
-const NOTE: &str = "sidebar";
+const NOTE: &str = "view";
 const PROFILES_CLOSED: &str = "profiles-closed";
 const GROUPS_CLOSED: &str = "groups-closed";
+const CLASSIC: &str = "classic";
 
 thread_local! {
     static WIDTH: Cell<Pixels> = const { Cell::new(USUAL) };
     static SHOWN: Cell<Pixels> = const { Cell::new(USUAL) };
+    static DESIGN: Cell<Design> = const { Cell::new(Design::New) };
 }
 
 pub fn fit(window: &Window) {
@@ -58,7 +61,11 @@ pub fn width() -> Pixels {
 }
 
 pub fn search_width(window: &Window) -> Pixels {
-    (window.viewport_size().width - width() - BESIDE_SEARCH).clamp(px(160.), px(260.))
+    (window.viewport_size().width - width() - BESIDE_SEARCH).clamp(px(140.), px(260.))
+}
+
+pub fn design() -> Design {
+    DESIGN.get()
 }
 
 pub fn inner_width() -> Pixels {
@@ -76,7 +83,55 @@ enum List {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Design {
+    #[default]
+    New,
+    Classic,
+}
+
+impl Design {
+    pub const ALL: [Self; 2] = [Self::New, Self::Classic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "New",
+            Self::Classic => "Classic",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Name,
+    Changed,
+    Added,
+}
+
+impl Sort {
+    pub const ALL: [Self; 3] = [Self::Name, Self::Changed, Self::Added];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Changed => "Recently changed",
+            Self::Added => "Recently added",
+        }
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Self::Name => "by-name",
+            Self::Changed => "by-change",
+            Self::Added => "by-age",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Navigation {
+    pub sort: Sort,
+    design: Design,
     profiles_closed: bool,
     groups_closed: bool,
     is_resizing: bool,
@@ -93,20 +148,34 @@ impl Navigation {
             profiles_closed: has(PROFILES_CLOSED),
             groups_closed: has(GROUPS_CLOSED),
             is_resizing: false,
+            design: if has(CLASSIC) {
+                Design::Classic
+            } else {
+                Design::New
+            },
+            sort: Sort::ALL
+                .into_iter()
+                .find(|sort| has(sort.note()))
+                .unwrap_or_default(),
         };
         (navigation, width)
     }
 
     fn to_note(self, width: Pixels) -> String {
         let mut note = f32::from(width).to_string();
-        for (closed, name) in [
+        for (is_set, name) in [
             (self.profiles_closed, PROFILES_CLOSED),
             (self.groups_closed, GROUPS_CLOSED),
+            (self.design == Design::Classic, CLASSIC),
         ] {
-            if closed {
+            if is_set {
                 note.push(' ');
                 note.push_str(name);
             }
+        }
+        if self.sort != Sort::default() {
+            note.push(' ');
+            note.push_str(self.sort.note());
         }
         note
     }
@@ -160,7 +229,7 @@ impl Item {
 }
 
 impl PassLocker {
-    pub fn load_navigation(&mut self) {
+    pub fn load_navigation(&mut self, cx: &mut App) {
         let note = self
             .directory
             .as_ref()
@@ -169,12 +238,31 @@ impl PassLocker {
         let (navigation, width) = Navigation::from_note(&note);
         self.navigation = navigation;
         WIDTH.set(width);
+        DESIGN.set(navigation.design);
+        theme::apply(cx);
     }
 
     fn save_navigation(&self) {
         if let Some(directory) = &self.directory {
             let _ = std::fs::write(directory.join(NOTE), self.navigation.to_note(WIDTH.get()));
         }
+    }
+
+    pub fn set_design(&mut self, design: Design, cx: &mut Context<Self>) {
+        self.navigation.design = design;
+        self.save_navigation();
+        DESIGN.set(design);
+        theme::apply(cx);
+        cx.refresh_windows();
+    }
+
+    pub fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.navigation.sort = sort;
+        self.save_navigation();
+        if let Some(main) = self.main() {
+            main.sort = sort;
+        }
+        cx.notify();
     }
 
     fn toggle_list(&mut self, list: List, cx: &mut Context<Self>) {
@@ -740,16 +828,18 @@ fn sub_item(
 mod tests {
     use gpui_kit::px;
 
-    use super::{NARROWEST, Navigation, USUAL, WIDEST, shown};
+    use super::{Design, NARROWEST, Navigation, Sort, USUAL, WIDEST, shown};
 
     #[test]
     fn remembers_width_and_closed_lists() {
         let navigation = Navigation {
             groups_closed: true,
+            sort: Sort::Changed,
+            design: Design::Classic,
             ..Default::default()
         };
         let note = navigation.to_note(px(240.));
-        assert_eq!(note, "240 groups-closed");
+        assert_eq!(note, "240 groups-closed classic by-change");
         assert_eq!(Navigation::from_note(&note), (navigation, px(240.)));
     }
 

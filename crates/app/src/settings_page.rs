@@ -18,8 +18,9 @@ use vault_core::{Error, KdfParams};
 use crate::{
     app::{Main, PassLocker, Screen},
     gate::{ShowRecoveryKey, format_stamp, on_enter},
+    navigation::{self, Design},
     panels::{page_columns, rows, section, segments, setting, side_by_side, wide_page},
-    widgets::{heading, hint, labeled, password_input, read_secret, row},
+    widgets::{heading, hint, labeled, page_title, password_input, read_secret, row},
 };
 
 #[derive(Clone, Copy)]
@@ -343,6 +344,25 @@ impl PassLocker {
         )
     }
 
+    fn design_setting(&self, cx: &mut Context<Self>) -> Div {
+        let choices = Design::ALL.map(|option| {
+            let button = Button::new(option.label())
+                .label(option.label())
+                .on_click(cx.listener(move |this, _, _, cx| this.set_design(option, cx)));
+            (button, option == navigation::design())
+        });
+        v_flex()
+            .gap_3()
+            .child(setting(
+                IconName::Palette,
+                "Design",
+                "New shows a list with the details beside it. Classic shows cards and opens the details in a window.",
+                None,
+                cx,
+            ))
+            .child(segments(choices, cx))
+    }
+
     fn backups_section(&self, cx: &mut Context<Self>) -> Div {
         let backups = self
             .store
@@ -382,8 +402,9 @@ impl PassLocker {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let security = self.security_section(main, cx).into_any_element();
-        let general =
-            std::iter::once(self.quick_search_setting(cx)).chain(self.startup_setting(cx));
+        let general = [self.design_setting(cx), self.quick_search_setting(cx)]
+            .into_iter()
+            .chain(self.startup_setting(cx));
         let general: Vec<Div> = general.collect();
         let general = section("General", None, rows(general, cx), cx).into_any_element();
         let browser = self.extension_section(main, cx).into_any_element();
@@ -398,6 +419,10 @@ impl PassLocker {
                 vec![browser, backups],
             ],
         };
-        wide_page("settings", None, side_by_side(columns))
+        wide_page(
+            "settings",
+            Some(row().child(page_title("Settings"))),
+            side_by_side(columns),
+        )
     }
 }

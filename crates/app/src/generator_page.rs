@@ -22,7 +22,7 @@ use crate::{
     entries::{HIDDEN, day},
     motion::{CopyMark, CreatedNow, Creation, MarkNow, copy_icon},
     panels::{low_rows, pair, rows, section, segments, wide_page},
-    widgets::{card, heading, hint, row},
+    widgets::{card, hint, page_title, row},
 };
 
 const STRENGTHS: [(f64, &str); 4] = [
@@ -407,6 +407,19 @@ impl PassLocker {
                     .icon(Icon::new(IconName::RefreshCw).rotate(radians(turned * TAU)))
                     .label("Generate again")
                     .on_click(cx.listener(|this, _, _, cx| this.change_generator(cx, |_| {}))),
+            )
+            .child(
+                Button::new("save-as-login")
+                    .outline()
+                    .icon(IconName::Plus)
+                    .label("Save as login")
+                    .disabled(password.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let password = this.main().and_then(|main| main.generator.result.clone());
+                        if let Some(password) = password {
+                            this.save_password(password, window, cx);
+                        }
+                    })),
             );
         let shown = card(cx)
             .items_center()
@@ -433,7 +446,7 @@ impl PassLocker {
             Some(
                 row()
                     .justify_between()
-                    .child(heading("Generator"))
+                    .child(page_title("Generator"))
                     .child(kinds),
             ),
             v_flex()

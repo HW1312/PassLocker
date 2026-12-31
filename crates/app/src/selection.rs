@@ -5,9 +5,11 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, Sizable, WindowExt,
         button::{Button, ButtonVariant, ButtonVariants},
+        h_flex,
         input::Input,
         menu::{DropdownMenu, PopupMenuItem},
         notification::Notification,
+        v_flex,
     },
     prelude::*,
     *,
@@ -16,8 +18,8 @@ use vault_core::{EntryId, Source, Vault, unix_now};
 
 use crate::{
     app::{Main, PassLocker, Section},
-    entries::PAGE_PADDING,
-    widgets::{hint, labeled, row, text_input},
+    entries::{PAGE_PADDING, centered},
+    widgets::{heading, hint, labeled, row, text_input},
 };
 
 #[derive(Default)]
@@ -59,6 +61,13 @@ fn entries_count(count: usize) -> String {
 impl Main {
     fn shown_ids(&self, cx: &App) -> Vec<EntryId> {
         self.visible(cx).iter().map(|entry| entry.id).collect()
+    }
+
+    fn chosen_label(&self, cx: &App) -> String {
+        match self.chosen(cx).len() {
+            0 => "Click what you want to select".to_owned(),
+            chosen => format!("{} selected", entries_count(chosen)),
+        }
     }
 
     /// Only what is on the page, so that nothing happens to entries the search hides.
@@ -325,17 +334,6 @@ impl PassLocker {
 
     pub fn selection_bar(&self, main: &Main, cx: &mut Context<Self>) -> Option<Div> {
         main.selection.as_ref()?;
-        let chosen = main.chosen(cx).len();
-        let has_all = chosen > 0 && chosen == main.shown_ids(cx).len();
-        let nothing = chosen == 0;
-        let action = |id: &'static str, icon: IconName, label: &'static str| {
-            Button::new(id)
-                .outline()
-                .small()
-                .icon(icon)
-                .label(label)
-                .disabled(nothing)
-        };
         let bar = row()
             .flex_none()
             .mx(PAGE_PADDING)
@@ -344,68 +342,102 @@ impl PassLocker {
             .py_2()
             .rounded_lg()
             .bg(cx.theme().list_active)
-            .child(hint(
-                if nothing {
-                    "Click what you want to select".to_owned()
-                } else {
-                    format!("{} selected", entries_count(chosen))
-                },
-                cx,
-            ))
-            .child(
-                Button::new("select-all")
-                    .ghost()
-                    .small()
-                    .label(if has_all { "Select none" } else { "Select all" })
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_all(!has_all, cx))),
-            )
-            .child(div().flex_1());
-        let bar = if main.section == Section::Trash {
-            bar.child(
-                action("restore-chosen", IconName::Undo2, "Restore").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.change_chosen("restored", window, cx, |vault, ids| {
-                            ids.iter()
-                                .try_for_each(|id| vault.data.restore_from_trash(*id))
-                        })
-                    },
-                )),
-            )
-            .child(
-                action("purge-chosen", IconName::Trash, "Delete permanently")
-                    .on_click(cx.listener(|this, _, window, cx| this.purge_chosen(window, cx))),
-            )
-        } else {
-            let to = action("move-chosen", IconName::FolderInput, "Move to");
-            let to = if main.section == Section::Secrets {
-                self.group_menu(main, to, cx).into_any_element()
-            } else {
-                self.source_menu(main, to, cx).into_any_element()
-            };
-            bar.child(
-                action("favorite-chosen", IconName::Star, "Favorite").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.change_chosen("added to favorites", window, cx, |vault, ids| {
-                            ids.iter()
-                                .try_for_each(|id| vault.data.set_favorite(*id, true))
-                        })
-                    },
-                )),
-            )
-            .child(to)
-            .child(
-                action("trash-chosen", IconName::Trash, "Move to trash").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.change_chosen("moved to trash", window, cx, |vault, ids| {
-                            let now = unix_now();
-                            ids.iter()
-                                .try_for_each(|id| vault.data.move_to_trash(*id, now))
-                        })
-                    },
-                )),
-            )
-        };
+            .child(hint(main.chosen_label(cx), cx))
+            .child(self.select_all_button(main, cx))
+            .child(div().flex_1())
+            .children(self.chosen_actions(main, cx));
         Some(bar)
+    }
+
+    pub fn selection_panel(&self, main: &Main, cx: &mut Context<Self>) -> Div {
+        let icon = h_flex()
+            .size_16()
+            .items_center()
+            .justify_center()
+            .rounded_xl()
+            .bg(cx.theme().list_active)
+            .child(
+                Icon::new(IconName::ListChecks)
+                    .size_8()
+                    .text_color(cx.theme().link),
+            );
+        let actions = self.chosen_actions(main, cx);
+        centered(
+            v_flex()
+                .w(px(300.))
+                .gap_2()
+                .items_center()
+                .child(icon)
+                .child(heading(main.chosen_label(cx)).pt_2())
+                .child(hint("With Shift you select everything in between.", cx).pb_3())
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .children(actions),
+                )
+                .child(self.select_all_button(main, cx)),
+        )
+    }
+
+    fn select_all_button(&self, main: &Main, cx: &mut Context<Self>) -> Button {
+        let chosen = main.chosen(cx).len();
+        let has_all = chosen > 0 && chosen == main.shown_ids(cx).len();
+        Button::new("select-all")
+            .ghost()
+            .small()
+            .label(if has_all { "Select none" } else { "Select all" })
+            .on_click(cx.listener(move |this, _, _, cx| this.select_all(!has_all, cx)))
+    }
+
+    fn chosen_actions(&self, main: &Main, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let nothing = main.chosen(cx).is_empty();
+        let action = |id: &'static str, icon: IconName, label: &'static str| {
+            Button::new(id)
+                .outline()
+                .small()
+                .icon(icon)
+                .label(label)
+                .disabled(nothing)
+        };
+        if main.section == Section::Trash {
+            let restore = action("restore-chosen", IconName::Undo2, "Restore").on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.change_chosen("restored", window, cx, |vault, ids| {
+                        ids.iter()
+                            .try_for_each(|id| vault.data.restore_from_trash(*id))
+                    })
+                }),
+            );
+            let purge = action("purge-chosen", IconName::Trash, "Delete permanently")
+                .on_click(cx.listener(|this, _, window, cx| this.purge_chosen(window, cx)));
+            return vec![restore.into_any_element(), purge.into_any_element()];
+        }
+        let favorite = action("favorite-chosen", IconName::Star, "Favorite").on_click(cx.listener(
+            |this, _, window, cx| {
+                this.change_chosen("added to favorites", window, cx, |vault, ids| {
+                    ids.iter()
+                        .try_for_each(|id| vault.data.set_favorite(*id, true))
+                })
+            },
+        ));
+        let to = action("move-chosen", IconName::FolderInput, "Move to");
+        let to = if main.section == Section::Secrets {
+            self.group_menu(main, to, cx).into_any_element()
+        } else {
+            self.source_menu(main, to, cx).into_any_element()
+        };
+        let trash = action("trash-chosen", IconName::Trash, "Move to trash").on_click(cx.listener(
+            |this, _, window, cx| {
+                this.change_chosen("moved to trash", window, cx, |vault, ids| {
+                    let now = unix_now();
+                    ids.iter()
+                        .try_for_each(|id| vault.data.move_to_trash(*id, now))
+                })
+            },
+        ));
+        vec![favorite.into_any_element(), to, trash.into_any_element()]
     }
 }
 

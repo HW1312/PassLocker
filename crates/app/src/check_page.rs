@@ -2,7 +2,13 @@ use std::collections::HashSet;
 
 use gpui_kit::{
     assets::IconName,
-    component::{ActiveTheme, Icon, h_flex, spinner::Spinner, v_flex},
+    component::{
+        ActiveTheme, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex,
+        spinner::Spinner,
+        v_flex,
+    },
     prelude::*,
     *,
 };
@@ -10,9 +16,9 @@ use vault_core::{EntryId, PasswordCheck, check::Weakness};
 
 use crate::{
     app::{Main, PassLocker},
-    entries::marked_title,
+    entries::{marked_title, web_link},
     panels::{low_rows, pair, section, wide_page},
-    widgets::{card, empty_state, heading, hint, row},
+    widgets::{card, empty_state, hint, page_title, row},
 };
 
 const MOST_SHOWN: usize = 100;
@@ -31,12 +37,22 @@ impl CheckState {
             all.len()
         })
     }
-}
 
-fn is_or_are(count: usize) -> String {
-    match count {
-        1 => "1 password is".into(),
-        _ => format!("{count} passwords are"),
+    pub fn remarks(&self, id: EntryId) -> Vec<String> {
+        let Some(check) = &self.result else {
+            return Vec::new();
+        };
+        let weak = check.weak.iter().find(|(weak, _)| *weak == id);
+        let weak = weak.map(|(_, weakness)| match weakness {
+            Weakness::VeryEasy => "This password is very easy to guess.".to_owned(),
+            Weakness::Easy => "This password is easy to guess.".to_owned(),
+        });
+        let shared = check.reused.iter().find(|ids| ids.contains(&id));
+        let shared = shared.map(|ids| match ids.len() - 1 {
+            1 => "Another login has the same password.".to_owned(),
+            others => format!("{others} other logins have the same password."),
+        });
+        weak.into_iter().chain(shared).collect()
     }
 }
 
@@ -87,6 +103,21 @@ impl PassLocker {
             .children(
                 note.map(|(text, color)| div().flex_none().text_sm().text_color(color).child(text)),
             )
+            .children(entry.websites().find_map(|url| web_link(url)).map(|link| {
+                Button::new(SharedString::from(format!(
+                    "fix-{list}-{}",
+                    String::from(id)
+                )))
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::ExternalLink).text_color(cx.theme().muted_foreground))
+                .accessibility_label(format!("Open the website of {}", entry.title))
+                .tooltip("Open website to change the password")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&link);
+                })
+            }))
             .child(
                 Icon::new(IconName::ChevronRight)
                     .size_4()
@@ -179,27 +210,50 @@ impl PassLocker {
             .into_any_element();
         }
         let reused: usize = check.reused.iter().map(Vec::len).sum();
-        let summary = format!(
-            "{} easy to guess, {reused} of {} logins share a password. Checked on this PC, nothing is sent anywhere.",
-            is_or_are(check.weak.len()),
-            check.checked,
-        );
+        let theme = cx.theme();
+        let fine = check.checked.saturating_sub(main.check.problems());
+        let color = |count: usize, color: Hsla| if count == 0 { theme.success } else { color };
+        let summary = h_flex().w_full().gap_3().children([
+            total(
+                check.weak.len(),
+                "easy to guess",
+                color(check.weak.len(), theme.danger),
+                cx,
+            ),
+            total(reused, "share a password", color(reused, theme.warning), cx),
+            total(fine, "without a problem", theme.success, cx),
+        ]);
         let content = v_flex()
             .w_full()
             .gap_4()
-            .child(hint(summary, cx).px_1())
+            .child(summary)
             .child(pair(
                 self.reused(main, check, cx),
                 self.weak(main, check, cx),
                 window,
-            ));
+            ))
+            .child(hint("Checked on this PC, nothing is sent anywhere.", cx).px_1());
         wide_page(
             "check",
-            Some(row().child(heading("Password check"))),
+            Some(row().child(page_title("Password check"))),
             content,
         )
         .into_any_element()
     }
+}
+
+fn total(count: usize, label: &'static str, color: Hsla, cx: &App) -> Div {
+    card(cx)
+        .flex_1()
+        .gap_0()
+        .child(
+            div()
+                .text_2xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(count.to_string()),
+        )
+        .child(hint(label, cx))
 }
 
 fn all_good(text: &'static str, cx: &App) -> Div {

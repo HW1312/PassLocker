@@ -5,6 +5,7 @@ use gpui_kit::{AssetSource, Result, SharedString, assets::Assets, assets::icon_a
 icon_assets!(
     OwnIcons,
     [
+        ArrowDownWideNarrow,
         BellOff,
         Blocks,
         Braces,
@@ -25,6 +26,7 @@ icon_assets!(
         LifeBuoy,
         ListChecks,
         Lock,
+        Palette,
         Paperclip,
         Pencil,
         Power,

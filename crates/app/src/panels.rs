@@ -3,19 +3,24 @@ use gpui_kit::{
     component::{
         ActiveTheme, Icon, Selectable, StyledExt,
         button::{Button, ButtonVariants},
-        h_flex, v_flex,
+        h_flex,
+        input::Input,
+        v_flex,
     },
     prelude::*,
     *,
 };
 
 use crate::{
+    app::Main,
     entries::{PAGE_PADDING, PAGE_TOP, columns, page},
+    navigation,
     widgets::{card, hint, row},
 };
 
-const NARROWEST: Pixels = px(410.);
+const NARROWEST: Pixels = px(390.);
 const GAP: Pixels = px(20.);
+const ROOM_FOR_KEYS: Pixels = px(180.);
 
 pub fn wide_page(id: &'static str, header: Option<Div>, content: impl IntoElement) -> Div {
     let above = if header.is_some() { px(0.) } else { px(16.) };
@@ -42,6 +47,26 @@ pub fn wide_page(id: &'static str, header: Option<Div>, content: impl IntoElemen
                 ),
             ),
         )
+}
+
+pub fn search_field(main: &Main, window: &Window, cx: &App) -> Div {
+    let width = navigation::search_width(window);
+    div()
+        .w(width)
+        .flex_none()
+        .child(search_box(main, width > ROOM_FOR_KEYS, cx))
+}
+
+pub fn search_box(main: &Main, has_room: bool, cx: &App) -> Input {
+    let is_empty = main.search.read(cx).value().is_empty();
+    Input::new(&main.search)
+        .id("search")
+        .aria_label("Search")
+        .prefix(IconName::Search)
+        .cleanable(true)
+        .when(is_empty && has_room, |input| {
+            input.suffix(hint("Ctrl+F", cx).text_xs())
+        })
 }
 
 pub fn page_columns(window: &Window, most: usize) -> usize {

@@ -4,24 +4,25 @@ use gpui_kit::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         h_flex,
-        input::Input,
+        menu::ContextMenuExt,
         progress::ProgressCircle,
         v_flex,
     },
     prelude::*,
     *,
 };
-use vault_core::{Entry, unix_now};
+use vault_core::{Entry, import::site, unix_now};
 
 use crate::{
     app::{Main, PassLocker, Section},
     drag,
-    entries::{CARD_GAP, PAGE_PADDING, PAGE_TOP, centered, columns, marked_title, page},
-    navigation,
-    widgets::{action_tile, heading, hint, row, welcome},
+    entries::{CARD_GAP, PAGE_PADDING, PAGE_TOP, centered, columns, marked_title},
+    entry_menu::entry_menu,
+    list_page::{LIST_PADDING, code_color, list_width, next_code, spaced_code, time_bar},
+    navigation::{self, Design},
+    panels::{search_field, wide_page},
+    widgets::{action_tile, hint, page_title, row, welcome},
 };
-
-const ALMOST_OVER: u64 = 5;
 
 impl PassLocker {
     fn import_codes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -41,65 +42,110 @@ impl PassLocker {
 
         let codes = main.visible(cx);
         let nothing_found = codes.is_empty();
-        let (_, width) = columns(window, px(250.));
+        let width = match (navigation::design(), list_width(window)) {
+            (Design::New, Some(list)) => list - LIST_PADDING * 2.,
+            (Design::New, None) => columns(window, px(290.)).1,
+            (Design::Classic, _) => columns(window, px(250.)).1,
+        };
         let cards: Vec<AnyElement> = codes
             .into_iter()
             .enumerate()
             .filter_map(|(index, entry)| self.code_card(main, index, entry, width, cx))
             .collect();
-        page("authenticator")
+        if navigation::design() == Design::New && list_width(window).is_some() {
+            return self.code_list(main, cards, window, cx);
+        }
+        let header = row()
+            .gap_3()
+            .child(page_title("Authenticator"))
+            .child(hint(cards.len().to_string(), cx))
+            .child(div().flex_1())
+            .child(search_field(main, window, cx))
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_4()
-                    .px(PAGE_PADDING)
-                    .pt(PAGE_TOP)
-                    .pb(PAGE_PADDING)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap_3()
-                            .child(heading("Authenticator").flex_1())
-                            .child(
-                                div().w(navigation::search_width(window)).flex_none().child(
-                                    Input::new(&main.search)
-                                        .id("search")
-                                        .aria_label("Search")
-                                        .prefix(IconName::Search)
-                                        .cleanable(true),
-                                ),
-                            )
-                            .child(
-                                Button::new("import-codes")
-                                    .outline()
-                                    .icon(IconName::QrCode)
-                                    .label("Import")
-                                    .tooltip("From Google Authenticator")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.import_codes(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("new-code")
-                                    .primary()
-                                    .icon(IconName::Plus)
-                                    .label("Add code")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_entry(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(h_flex().w_full().flex_wrap().gap(CARD_GAP).children(cards))
-                    .child(hint(
-                        if nothing_found {
-                            "Nothing found."
-                        } else {
-                            "Click a code to copy it."
-                        },
-                        cx,
-                    )),
+                Button::new("import-codes")
+                    .outline()
+                    .icon(IconName::QrCode)
+                    .label("Import")
+                    .tooltip("From Google Authenticator")
+                    .on_click(cx.listener(|this, _, window, cx| this.import_codes(window, cx))),
             )
-            .into_any_element()
+            .child(
+                Button::new("new-code")
+                    .primary()
+                    .icon(IconName::Plus)
+                    .label("Add code")
+                    .tooltip("Ctrl+N")
+                    .on_click(cx.listener(|this, _, window, cx| this.new_entry(window, cx))),
+            );
+        if nothing_found {
+            return v_flex()
+                .size_full()
+                .child(header.w_full().px(PAGE_PADDING).pt(PAGE_TOP).pb_4())
+                .child(div().flex_1().min_h_0().w_full().child(self.nothing_found(
+                    main,
+                    "Authenticator",
+                    cx,
+                )))
+                .into_any_element();
+        }
+        wide_page(
+            "authenticator",
+            Some(header),
+            v_flex()
+                .w_full()
+                .gap_4()
+                .child(h_flex().w_full().flex_wrap().gap(CARD_GAP).children(cards))
+                .child(hint("Click a code to copy it.", cx)),
+        )
+        .into_any_element()
+    }
+
+    fn code_list(
+        &self,
+        main: &Main,
+        cards: Vec<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let actions = row()
+            .flex_none()
+            .child(
+                Button::new("import-codes")
+                    .outline()
+                    .icon(IconName::QrCode)
+                    .accessibility_label("Import")
+                    .tooltip("Import from Google Authenticator")
+                    .on_click(cx.listener(|this, _, window, cx| this.import_codes(window, cx))),
+            )
+            .child(
+                Button::new("new-code")
+                    .primary()
+                    .icon(IconName::Plus)
+                    .accessibility_label("Add code")
+                    .tooltip("Add code (Ctrl+N)")
+                    .on_click(cx.listener(|this, _, window, cx| this.new_entry(window, cx))),
+            );
+        let header = self.list_header(main, None, "Authenticator", cards.len(), actions, cx);
+        let list = if cards.is_empty() {
+            self.nothing_found(main, "Authenticator", cx)
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("code-list")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&main.code_scroll)
+                .px(LIST_PADDING)
+                .pb(LIST_PADDING)
+                .gap_2()
+                .children(cards)
+                .into_any_element()
+        };
+        let left = v_flex()
+            .size_full()
+            .child(header)
+            .child(div().flex_1().min_h_0().w_full().child(list));
+        self.beside(main, left, window, cx)
     }
 
     fn code_card(
@@ -113,19 +159,17 @@ impl PassLocker {
         let config = entry.otp.as_ref()?;
         let now = unix_now();
         let left = config.seconds_left(now);
-        let code = config.code_at(now).map_or_else(
-            |error| error.to_string(),
-            |code| {
-                let (head, tail) = code.expose().split_at(code.expose().len() / 2);
-                format!("{head} {tail}")
-            },
-        );
-        let theme = cx.theme();
-        let color = if left <= ALMOST_OVER {
-            theme.warning
+        let code = spaced_code(config, now);
+        let next = next_code(config, now);
+        let is_new = navigation::design() == Design::New;
+        let is_active = main.shows_beside && main.selected == Some(entry.id);
+        let subtitle = if entry.username.is_empty() {
+            site(&entry.url)
         } else {
-            theme.link
+            entry.username.clone()
         };
+        let theme = cx.theme();
+        let color = code_color(left, cx);
         let id = entry.id;
         let copied = config.clone();
         Some(
@@ -143,8 +187,16 @@ impl PassLocker {
                 .p_3()
                 .rounded_lg()
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.group_box)
+                .border_color(if is_active {
+                    theme.primary
+                } else {
+                    theme.border
+                })
+                .bg(if is_active {
+                    theme.list_active
+                } else {
+                    theme.group_box
+                })
                 .cursor_pointer()
                 .hover(|style| style.border_color(theme.primary).bg(theme.list_hover))
                 .focus_visible(|style| style.border_color(theme.ring))
@@ -158,9 +210,9 @@ impl PassLocker {
                                 .flex_1()
                                 .min_w_0()
                                 .child(marked_title(entry, cx))
-                                .child(hint(entry.username.clone(), cx).w_full().truncate()),
+                                .child(hint(subtitle, cx).w_full().truncate()),
                         )
-                        .child(
+                        .children((!main.shows_beside).then(|| {
                             Button::new(("open-code", index))
                                 .ghost()
                                 .small()
@@ -170,33 +222,44 @@ impl PassLocker {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.open_entry(id, cx);
-                                })),
-                        ),
+                                }))
+                        })),
                 )
                 .child(
                     row()
                         .w_full()
                         .child(
                             div()
-                                .flex_1()
+                                .flex_none()
                                 .text_2xl()
+                                .when(is_new, |code| code.text_size(px(30.)))
                                 .font_family("Consolas")
                                 .text_color(color)
                                 .child(code),
                         )
-                        .child(
-                            ProgressCircle::new(("code-left", index))
-                                .value(left as f32 / config.period.max(1) as f32 * 100.)
-                                .color(color)
-                                .accessibility_label("Time left"),
-                        )
-                        .child(hint(format!("{left} s"), cx).w(px(30.))),
+                        .child(div().flex_1().min_w_0().children(
+                            next.map(|next| hint(next, cx).font_family("Consolas").truncate()),
+                        ))
+                        .when(!is_new, |row| {
+                            row.child(
+                                ProgressCircle::new(("code-left", index))
+                                    .value(left as f32 / config.period.max(1) as f32 * 100.)
+                                    .color(color)
+                                    .accessibility_label("Time left"),
+                            )
+                        })
+                        .child(hint(format!("{left} s"), cx).w(px(30.)).text_right()),
                 )
+                .children(is_new.then(|| time_bar(config, now, cx)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Ok(code) = copied.code_at(unix_now()) {
                         this.copy("Code", code.expose(), window, cx);
                     }
+                    if this.main().is_some_and(|main| main.shows_beside) {
+                        this.open_entry(id, cx);
+                    }
                 }))
+                .context_menu(entry_menu(cx.weak_entity(), entry))
                 .into_any_element(),
         )
     }

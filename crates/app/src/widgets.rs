@@ -12,7 +12,10 @@ use gpui_kit::{
 };
 use vault_core::Secret;
 
-use crate::assets::LOGO;
+use crate::{
+    assets::LOGO,
+    navigation::{self, Design},
+};
 
 const LOGO_SIZE: f32 = 1.;
 const LOGO_MARGIN: f32 = 0.16;
@@ -67,6 +70,15 @@ pub fn heading(title: impl Into<SharedString>) -> Div {
         .child(title.into())
 }
 
+pub fn page_title(title: impl Into<SharedString>) -> Div {
+    match navigation::design() {
+        Design::New => heading(title)
+            .text_size(px(22.))
+            .font_weight(FontWeight::BOLD),
+        Design::Classic => heading(title),
+    }
+}
+
 pub fn wordmark(size: Pixels, cx: &App) -> impl IntoElement {
     let logo = size * LOGO_SIZE;
     h_flex()
@@ -112,6 +124,9 @@ pub fn card(cx: &App) -> Div {
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().group_box)
+        .when(navigation::design() == Design::New, |card| {
+            card.rounded_xl().shadow_sm()
+        })
 }
 
 pub fn letter_tile(name: &str, cx: &App) -> Div {

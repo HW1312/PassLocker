@@ -97,6 +97,16 @@ impl RemovalNow {
         }
     }
 
+    pub fn crumbling(self, content: Option<AnyElement>, behind: Hsla, cx: &App) -> Div {
+        div()
+            .relative()
+            .size_full()
+            .when(self.time < CRUMBLING, |slot| {
+                slot.children(content).child(self.erased(behind))
+            })
+            .child(div().absolute().inset_0().child(self.dust(cx)))
+    }
+
     fn erased(self, behind: Hsla) -> impl IntoElement {
         div().absolute().inset_0().occlude().child(
             canvas(
