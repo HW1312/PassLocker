@@ -1677,7 +1677,7 @@ impl PassLocker {
                             .flex_none()
                             .text_color(cx.theme().warning),
                     )
-                    .child(hint(remark, cx)),
+                    .child(hint(remark, cx).flex_1().min_w_0()),
             );
         }
         if !entry.old_passwords.is_empty() {

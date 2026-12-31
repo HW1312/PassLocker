@@ -12,7 +12,10 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use vault_core::{EntryId, PasswordCheck, check::Weakness};
+use vault_core::{
+    EntryId, PasswordCheck,
+    check::{Similar, Weakness},
+};
 
 use crate::{
     app::{Main, PassLocker},
@@ -22,6 +25,7 @@ use crate::{
 };
 
 const MOST_SHOWN: usize = 100;
+const MOST_PAIRS: usize = 20;
 
 #[derive(Default)]
 pub struct CheckState {
@@ -52,7 +56,11 @@ impl CheckState {
             1 => "Another login has the same password.".to_owned(),
             others => format!("{others} other logins have the same password."),
         });
-        weak.into_iter().chain(shared).collect()
+        let similar = check.similar.iter().flatten().any(|side| side.id == id);
+        let similar = similar.then(|| {
+            "Another login for this website has almost the same username. Maybe a typo?".to_owned()
+        });
+        weak.into_iter().chain(shared).chain(similar).collect()
     }
 }
 
@@ -126,6 +134,92 @@ impl PassLocker {
             )
             .on_click(cx.listener(move |this, _, _, cx| this.open_entry(id, cx)));
         Some(div().child(row))
+    }
+
+    fn similar_row(&self, main: &Main, side: &Similar, cx: &mut Context<Self>) -> Option<Div> {
+        let id = side.id;
+        let entry = main.vault.data.get(id)?;
+        let mark = HighlightStyle {
+            color: Some(cx.theme().warning),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        let name = entry.username.clone();
+        let marked = name
+            .get(side.difference.clone())
+            .is_some_and(|part| !part.is_empty());
+        let marks = marked.then(|| (side.difference.clone(), mark));
+        let used = match side.used_elsewhere {
+            0 => "not used anywhere else".to_owned(),
+            1 => "also used for 1 other login".to_owned(),
+            others => format!("also used for {others} other logins"),
+        };
+        let key = String::from(id);
+        let row = h_flex()
+            .id(SharedString::from(format!("similar-{key}")))
+            .role(Role::Button)
+            .aria_label(format!("Open {}, {name}", entry.title))
+            .tab_index(0)
+            .w_full()
+            .gap_3()
+            .cursor_pointer()
+            .child(self.entry_icon(main, entry, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .child(StyledText::new(name.clone()).with_highlights(marks)),
+                    )
+                    .child(
+                        hint(format!("{} · {used}", entry.title), cx)
+                            .w_full()
+                            .truncate(),
+                    ),
+            )
+            .child(
+                Button::new(SharedString::from(format!("trash-similar-{key}")))
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::Trash).text_color(cx.theme().muted_foreground))
+                    .accessibility_label(format!("Move {name} to trash"))
+                    .tooltip("Move to trash")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.trash_entry(id, window, cx);
+                    })),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.open_entry(id, cx)));
+        Some(div().child(row))
+    }
+
+    fn similar(&self, main: &Main, check: &PasswordCheck, cx: &mut Context<Self>) -> Option<Div> {
+        let blocks: Vec<Div> = check
+            .similar
+            .iter()
+            .take(MOST_PAIRS)
+            .map(|pair| {
+                let rows: Vec<Div> = pair
+                    .iter()
+                    .filter_map(|side| self.similar_row(main, side, cx))
+                    .collect();
+                low_rows(rows, cx)
+            })
+            .collect();
+        let hidden = check.similar.len().saturating_sub(MOST_PAIRS);
+        let text = "Same website and password, only the marked letters differ. Try which login works before you delete the other one.";
+        (!blocks.is_empty()).then(|| {
+            let content = v_flex()
+                .w_full()
+                .gap_3()
+                .children(blocks)
+                .children((hidden > 0).then(|| hint(format!("And {hidden} more."), cx).px_1()))
+                .child(hint(text, cx).px_1());
+            section("Almost the same, maybe a typo?", None, content, cx)
+        })
     }
 
     fn reused(&self, main: &Main, check: &PasswordCheck, cx: &mut Context<Self>) -> Div {
@@ -227,6 +321,7 @@ impl PassLocker {
             .w_full()
             .gap_4()
             .child(summary)
+            .children(self.similar(main, check, cx))
             .child(pair(
                 self.reused(main, check, cx),
                 self.weak(main, check, cx),

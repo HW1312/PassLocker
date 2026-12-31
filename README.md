@@ -42,7 +42,7 @@ All accounts in the pictures are made up.
 - Passwords with email/username, website, note, and a trash. One login can have
   several websites, such as amazon.de and amazon.com
 - Password check: shows which passwords are easy to guess or used more than
-  once, completely offline
+  once, and logins that look saved twice because of a typo, completely offline
 - Select several entries to move, favorite, delete or restore them together:
   with the button next to the search, `Ctrl`+click or `Shift`+click
 - Favorites: pinned entries come first in the list and in the quick search
