@@ -17,6 +17,7 @@ use vault_core::{Entry, EntryId, unix_now};
 use crate::{
     app::{Main, PassLocker, Section},
     entries::{CARD_GAP, Editor, PAGE_PADDING},
+    navigation::group_icon,
     widgets::{choice, labeled, text_input},
 };
 
@@ -156,11 +157,7 @@ impl PassLocker {
             .gap_2()
             .min_w_0()
             .when(!inside && !place.group.is_empty(), |title| {
-                title.child(
-                    Icon::new(IconName::Folder)
-                        .size_4()
-                        .text_color(theme.muted_foreground),
-                )
+                title.child(group_icon(main, &place.group, cx))
             })
             .child(div().min_w_0().truncate().font_semibold().child(name))
             .children(environment.map(|environment| {
@@ -208,10 +205,7 @@ impl PassLocker {
             .into_any_element()
     }
 
-    pub fn rename_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(current) = self.main().and_then(|main| main.group.clone()) else {
-            return;
-        };
+    pub fn rename_group(&mut self, current: String, window: &mut Window, cx: &mut Context<Self>) {
         let name = text_input("Name of the group", &current, window, cx);
         let this = cx.weak_entity();
         let input = name.clone();
@@ -229,10 +223,15 @@ impl PassLocker {
                         return false;
                     }
                     this.update(cx, |this, cx| {
+                        let is_shown = this
+                            .main()
+                            .is_some_and(|main| main.group.as_ref() == Some(&current));
                         let renamed = this.commit(window, cx, |vault| {
                             Ok(vault.data.rename_group(&current, &new, unix_now()))
                         });
-                        if let (Some(name), Some(main)) = (renamed, this.main()) {
+                        if let (Some(name), Some(main)) = (renamed, this.main())
+                            && is_shown
+                        {
                             main.group = Some(name);
                         }
                     })

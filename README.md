@@ -55,6 +55,8 @@ All accounts in the pictures are made up.
   files, database and server logins, recovery codes, plus your own fields.
   Sort them into groups such as “GitHub” or “Project 1”, and those into
   environments such as production and staging
+- Shortcuts in the window: `Ctrl+1` to `Ctrl+7` open the pages, `Ctrl+K`
+  searches everything, `Ctrl+N` adds an entry and `Ctrl+L` locks
 - Quick search: press `Ctrl+Shift+Space` anywhere in Windows, type a few letters
   and press Enter to copy the password. `Ctrl+Shift+Enter` types username and
   password into the program you came from, without the clipboard. You can change
@@ -225,6 +227,7 @@ in `backups`. The format is described in [docs/FORMAT.md](docs/FORMAT.md). If yo
 allow screenshots, an empty file named `screenshots-allowed` appears there, so
 that the unlock screen knows about it before the vault is open. For the same
 reason, `quick-search` holds the shortcut if you change it.
+`sidebar` remembers how wide the sidebar is and which lists are closed.
 
 ## Security issues
 

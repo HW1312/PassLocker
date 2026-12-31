@@ -17,6 +17,7 @@ use crate::{
     app::{Main, PassLocker, Section},
     drag,
     entries::{CARD_GAP, PAGE_PADDING, PAGE_TOP, centered, columns, marked_title, page},
+    navigation,
     widgets::{action_tile, heading, hint, row, welcome},
 };
 
@@ -60,7 +61,7 @@ impl PassLocker {
                             .gap_3()
                             .child(heading("Authenticator").flex_1())
                             .child(
-                                div().w(px(260.)).flex_none().child(
+                                div().w(navigation::search_width(window)).flex_none().child(
                                     Input::new(&main.search)
                                         .id("search")
                                         .aria_label("Search")

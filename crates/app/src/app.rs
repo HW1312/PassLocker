@@ -7,7 +7,7 @@ use std::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Icon, Selectable, Sizable, TITLE_BAR_HEIGHT, TitleBar,
+        ActiveTheme, Disableable, Icon, Sizable, TITLE_BAR_HEIGHT, TitleBar,
         VirtualListScrollHandle, WindowExt,
         button::{Button, ButtonVariants},
         h_flex,
@@ -33,6 +33,7 @@ use crate::{
     gate::{BackupPicker, NewPassword, Setup, ShowRecoveryKey, Unlock, on_enter},
     generator_page::GeneratorState,
     import_page::ImportState,
+    navigation::{self, Navigation},
     platform::{self, ClipboardTicket},
     quick::{QuickSearch, Shortcut},
     removal::Removal,
@@ -40,13 +41,19 @@ use crate::{
     settings_page::SettingsState,
     tray::{Tray, TrayEvent},
     updates::Updates,
-    widgets::{text_input, wordmark},
+    widgets::text_input,
 };
 
-actions!(passlocker, [LockNow, FocusSearch, NewEntry, CloseModal]);
+actions!(
+    passlocker,
+    [LockNow, FocusSearch, SearchAll, NewEntry, CloseModal]
+);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = passlocker, no_json)]
+pub struct GoTo(pub Section);
 
 const SECONDS_PER_MINUTE: u64 = if cfg!(feature = "ui-driver") { 3 } else { 60 };
-pub const NAVIGATION_WIDTH: Pixels = px(184.);
 const SCREENSHOTS_ALLOWED: &str = "screenshots-allowed";
 const QUICK_SEARCH: &str = "quick-search";
 const JUST_AFTER: Duration = Duration::from_millis(10);
@@ -115,6 +122,7 @@ pub struct PassLocker {
     pub quick: QuickSearch,
     pub shortcut: Option<Shortcut>,
     pub shortcut_taken: bool,
+    pub navigation: Navigation,
     capture_blocked: bool,
     last_activity: Instant,
     clipboard: Option<Copied>,
@@ -176,6 +184,7 @@ impl PassLocker {
             quick: QuickSearch::default(),
             shortcut: None,
             shortcut_taken: false,
+            navigation: Navigation::default(),
             capture_blocked: true,
             last_activity: Instant::now(),
             clipboard: None,
@@ -183,6 +192,7 @@ impl PassLocker {
             tray,
             _ticker: ticker,
         };
+        this.load_navigation();
         match screen {
             Some(screen) => this.screen = screen,
             None => this.show_gate(window, cx),
@@ -337,6 +347,7 @@ impl PassLocker {
         self.sync_capture(window, cx);
         frame::fit(&*window, false, cx);
         self.load_icons(cx);
+        self.check_passwords(cx);
         #[cfg(feature = "ui-driver")]
         self.load_test_import(window, cx);
         self.last_activity = Instant::now();
@@ -545,7 +556,15 @@ impl PassLocker {
             .data
             .active()
             .chain(main.vault.data.trashed())
-            .map(|entry| site(&entry.url))
+            .map(|entry| entry.url.as_str())
+            .chain(
+                main.vault
+                    .data
+                    .active()
+                    .map(|entry| entry.group.as_str())
+                    .filter(|group| group.contains('.')),
+            )
+            .map(site)
             .filter(|host| !host.is_empty() && !main.icon_hosts.contains(host))
             .collect();
         if new.is_empty() || databases.is_empty() {
@@ -661,173 +680,14 @@ impl PassLocker {
                     .update(cx, |search, cx| search.set_value("", window, cx));
                 cx.notify();
             }
-            this.check_passwords(cx);
         });
-    }
-
-    fn navigation(&self, main: &Main, cx: &mut Context<Self>) -> impl IntoElement {
-        let update = self.update_button("nav-update", cx);
-        let trashed = main.vault.data.trashed().count();
-        let item = |id: &'static str, icon: IconName, label: String, section: Section| {
-            Button::new(id)
-                .ghost()
-                .w_full()
-                .flex_none()
-                .accessibility_label(label.clone())
-                .child(nav_content(icon, label))
-                .selected(main.section == section && main.source.is_none() && main.group.is_none())
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.go_to(section, None, window, cx)),
-                )
-        };
-        let sources = main.vault.data.sources();
-        let grouped = !sources.is_empty();
-        let sources = sources.into_iter().map(|(source, count)| {
-            let label = format!("{} – {}", source.browser, source.name);
-            let active = main
-                .source
-                .as_ref()
-                .is_some_and(|s| s.is_same_profile(&source));
-            Button::new(SharedString::from(format!(
-                "source-{}-{}",
-                source.browser, source.profile
-            )))
-            .ghost()
-            .w_full()
-            .accessibility_label(label.clone())
-            .tooltip(label)
-            .child(sub_item(
-                browsers::icon(&self.browsers, &source.browser, cx),
-                source.name.clone(),
-                count,
-                cx,
-            ))
-            .selected(main.section == Section::Passwords && active)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.go_to(Section::Passwords, Some(source.clone()), window, cx)
-            }))
-        });
-        let sources = v_flex().w_full().flex_none().gap_1().children(sources);
-        let groups = main.vault.data.groups();
-        let has_groups = !groups.is_empty();
-        let groups = groups.into_iter().map(|(group, count)| {
-            Button::new(SharedString::from(format!("group-nav-{group}")))
-                .ghost()
-                .w_full()
-                .accessibility_label(group.clone())
-                .tooltip(group.clone())
-                .child(sub_item(
-                    Icon::new(IconName::Folder).size_4(),
-                    group.clone(),
-                    count,
-                    cx,
-                ))
-                .selected(main.section == Section::Secrets && main.group.as_ref() == Some(&group))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.go_to_group(group.clone(), window, cx)
-                }))
-        });
-        let groups = v_flex().w_full().flex_none().gap_1().children(groups);
-        let pages = v_flex()
-            .id("pages")
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .gap_1()
-            .overflow_y_scroll()
-            .child(item(
-                "nav-passwords",
-                IconName::KeyRound,
-                "Passwords".into(),
-                Section::Passwords,
-            ))
-            .when(grouped, |nav| nav.child(sources))
-            .child(item(
-                "nav-authenticator",
-                IconName::ShieldCheck,
-                "Authenticator".into(),
-                Section::Authenticator,
-            ))
-            .child(item(
-                "nav-secrets",
-                IconName::Braces,
-                "Secrets".into(),
-                Section::Secrets,
-            ))
-            .when(has_groups, |nav| nav.child(groups))
-            .child(item(
-                "nav-check",
-                IconName::ListChecks,
-                "Password check".into(),
-                Section::Check,
-            ))
-            .child(item(
-                "nav-generator",
-                IconName::Dices,
-                "Generator".into(),
-                Section::Generator,
-            ))
-            .child(item(
-                "nav-import",
-                IconName::Download,
-                "Import".into(),
-                Section::Import,
-            ))
-            .child(item(
-                "nav-trash",
-                IconName::Trash,
-                if trashed == 0 {
-                    "Trash".into()
-                } else {
-                    format!("Trash ({trashed})")
-                },
-                Section::Trash,
-            ));
-        v_flex()
-            .w(NAVIGATION_WIDTH)
-            .h_full()
-            .flex_none()
-            .p_2()
-            .gap_1()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
-            .child(
-                h_flex()
-                    .h(px(36.))
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .pl_3()
-                    .pr_1()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(wordmark(px(17.), cx))
-                    .child(
-                        div().occlude().child(
-                            Button::new("lock")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Lock)
-                                .accessibility_label("Lock")
-                                .tooltip("Lock PassLocker (Ctrl+L)")
-                                .on_click(cx.listener(|this, _, window, cx| this.lock(window, cx))),
-                        ),
-                    ),
-            )
-            .child(pages)
-            .children(update.map(|button| div().flex_none().mb_1().child(button)))
-            .child(item(
-                "nav-settings",
-                IconName::Settings,
-                "Settings".into(),
-                Section::Settings,
-            ))
     }
 }
 
 impl Render for PassLocker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.move_download(window, cx);
+        navigation::fit(window);
         let content = match &self.screen {
             Screen::Main(main) => {
                 let page = match main.section {
@@ -866,7 +726,7 @@ impl Render for PassLocker {
         };
         let small = frame::is_small();
         let beside_navigation = match &self.screen {
-            Screen::Main(_) => NAVIGATION_WIDTH,
+            Screen::Main(_) => navigation::width(),
             _ => px(0.),
         };
         let title_bar = TitleBar::new()
@@ -890,6 +750,14 @@ impl Render for PassLocker {
             .on_scroll(cx.listener(|this, _, _, _| this.last_activity = Instant::now()))
             .on_action(cx.listener(|this, _: &LockNow, window, cx| this.lock(window, cx)))
             .on_action(cx.listener(|this, _: &CloseModal, window, cx| this.close_modal(window, cx)))
+            .on_action(cx.listener(|this, GoTo(section): &GoTo, window, cx| {
+                this.go_to(*section, None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SearchAll, window, cx| {
+                if this.main().is_some() {
+                    this.toggle_quick_search(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewEntry, window, cx| this.new_entry(window, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if let Some(main) = this.main()
@@ -970,30 +838,6 @@ pub fn small_window_controls(cx: &App) -> Div {
             theme.danger,
             theme.danger_foreground,
         ))
-}
-
-pub fn nav_content(icon: IconName, label: String) -> Div {
-    h_flex()
-        .w_full()
-        .gap_2()
-        .child(Icon::new(icon).size_4())
-        .child(label)
-}
-
-fn sub_item(icon: impl IntoElement, name: String, count: usize, cx: &App) -> Div {
-    h_flex()
-        .w_full()
-        .gap_2()
-        .pl_4()
-        .child(icon)
-        .child(div().flex_1().min_w_0().truncate().child(name))
-        .child(
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(count.to_string()),
-        )
 }
 
 pub fn submit_button(id: &'static str, label: &'static str, busy: bool) -> Button {

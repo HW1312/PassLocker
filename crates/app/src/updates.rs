@@ -17,8 +17,9 @@ use gpui_kit::{
 };
 
 use crate::{
-    app::{Main, PassLocker, Screen, nav_content},
+    app::{Main, PassLocker, Screen},
     installer,
+    navigation::nav_content,
     panels::{rows, section, setting},
     platform,
     setup_window::{Job, SetupWindow},
@@ -48,7 +49,7 @@ impl Download {
         }
     }
 
-    fn bar(&self, id: &'static str, cx: &App) -> impl IntoElement + use<> {
+    fn bar(&self, id: &'static str, width: Pixels, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let part = self.shown;
         let progress = if self.arrived || self.transfer.part().is_some() {
@@ -61,7 +62,7 @@ impl Download {
                 .absolute()
                 .top_0()
                 .left_0()
-                .w(UPDATE_WIDTH)
+                .w(width)
                 .h_full()
                 .px(px(10.))
                 .gap_2()
@@ -75,7 +76,7 @@ impl Download {
             .role(Role::ProgressIndicator)
             .aria_label("Downloading the update")
             .relative()
-            .w(UPDATE_WIDTH)
+            .w(width)
             .h_8()
             .flex_none()
             .rounded(theme.radius)
@@ -88,7 +89,7 @@ impl Download {
                     .top_0()
                     .left_0()
                     .h_full()
-                    .w(UPDATE_WIDTH * part)
+                    .w(width * part)
                     .overflow_hidden()
                     .bg(theme.primary)
                     .child(line(theme.primary_foreground)),
@@ -305,10 +306,15 @@ impl PassLocker {
         }
     }
 
-    pub fn update_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn update_button(
+        &self,
+        id: &'static str,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let release = self.updates.available.as_ref()?;
         if let Some(download) = &self.updates.download {
-            return Some(download.bar(id, cx).into_any_element());
+            return Some(download.bar(id, width, cx).into_any_element());
         }
         let is_ready = self.updates.setup.is_some();
         let (icon, label) = if is_ready {
@@ -318,7 +324,7 @@ impl PassLocker {
         };
         let button = Button::new(id)
             .primary()
-            .w(UPDATE_WIDTH)
+            .w(width)
             .accessibility_label(label)
             .tooltip(format!("PassLocker {}", release.version))
             .child(nav_content(icon, label.into()))
@@ -344,16 +350,18 @@ impl PassLocker {
             );
             return section("Updates", None, rows([about], cx), cx);
         }
-        let button = self.update_button("update", cx).unwrap_or_else(|| {
-            Button::new("check-updates")
-                .outline()
-                .label("Check now")
-                .loading(self.updates.checking)
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.check_for_updates(true, window, cx)),
-                )
-                .into_any_element()
-        });
+        let button = self
+            .update_button("update", UPDATE_WIDTH, cx)
+            .unwrap_or_else(|| {
+                Button::new("check-updates")
+                    .outline()
+                    .label("Check now")
+                    .loading(self.updates.checking)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.check_for_updates(true, window, cx)),
+                    )
+                    .into_any_element()
+            });
         let about = setting(
             IconName::Download,
             version,

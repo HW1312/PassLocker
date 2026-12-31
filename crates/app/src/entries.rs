@@ -23,10 +23,11 @@ use vault_core::{
 };
 
 use crate::{
-    app::{Main, NAVIGATION_WIDTH, PassLocker, Screen, Section},
+    app::{Main, PassLocker, Screen, Section},
     browsers, drag,
     files::size_label,
     groups::{GridRow, Place, title_row},
+    navigation,
     removal::{ClosingRow, RemovalNow},
     scan,
     secrets::{FieldEditor, edit_fields, kind_tile, line_count, read_fields},
@@ -45,7 +46,7 @@ pub const HIDDEN: &str = "••••••••••••";
 const OLD_PASSWORDS: usize = 1000;
 
 pub fn columns(window: &Window, narrowest: Pixels) -> (usize, Pixels) {
-    let available = window.viewport_size().width - NAVIGATION_WIDTH - PAGE_PADDING * 2.;
+    let available = window.viewport_size().width - navigation::width() - PAGE_PADDING * 2.;
     let count = ((available + CARD_GAP) / (narrowest + CARD_GAP))
         .floor()
         .clamp(1., 5.);
@@ -95,7 +96,7 @@ pub fn in_sentence(label: &str) -> String {
     }
 }
 
-fn is_password(entry: &Entry) -> bool {
+pub fn is_password(entry: &Entry) -> bool {
     !entry.is_secret() && !entry.is_code_only()
 }
 
@@ -857,11 +858,15 @@ impl PassLocker {
                     .icon(IconName::Pencil)
                     .accessibility_label("Rename group")
                     .tooltip("Rename group")
-                    .on_click(cx.listener(|this, _, window, cx| this.rename_group(window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(group) = this.main().and_then(|main| main.group.clone()) {
+                            this.rename_group(group, window, cx);
+                        }
+                    }))
             }))
             .child(div().flex_1())
             .child(
-                div().w(px(260.)).flex_none().child(
+                div().w(navigation::search_width(window)).flex_none().child(
                     Input::new(&main.search)
                         .id("search")
                         .aria_label("Search")

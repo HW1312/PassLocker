@@ -162,6 +162,42 @@ impl PassLocker {
         });
     }
 
+    pub fn empty_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self
+            .main()
+            .map_or(0, |main| main.vault.data.trashed().count());
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .confirm()
+                .title(format!("Delete {} permanently?", entries_count(count)))
+                .description(
+                    "This empties the trash. After that, they can only be recovered from a backup.",
+                )
+                .ok_text("Empty trash")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        let emptied = this.commit(window, cx, |vault| {
+                            let trashed = vault.data.trashed().map(|entry| entry.id);
+                            let trashed: Vec<EntryId> = trashed.collect();
+                            trashed.iter().try_for_each(|id| vault.data.purge(*id))
+                        });
+                        if emptied.is_some() {
+                            window.push_notification(
+                                Notification::success("The trash is empty."),
+                                cx,
+                            );
+                        }
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
     fn move_to_group(&mut self, group: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.change_chosen("moved", window, cx, |vault, ids| {
             vault.data.move_to_group(ids, group, unix_now())

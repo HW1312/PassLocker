@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use gpui_kit::{
     assets::IconName,
     component::{ActiveTheme, Icon, h_flex, spinner::Spinner, v_flex},
@@ -7,7 +9,7 @@ use gpui_kit::{
 use vault_core::{EntryId, PasswordCheck, check::Weakness};
 
 use crate::{
-    app::{Main, PassLocker, Section},
+    app::{Main, PassLocker},
     entries::marked_title,
     panels::{low_rows, pair, section, wide_page},
     widgets::{card, empty_state, heading, hint, row},
@@ -21,6 +23,16 @@ pub struct CheckState {
     running: Option<Task<()>>,
 }
 
+impl CheckState {
+    pub fn problems(&self) -> usize {
+        self.result.as_ref().map_or(0, |check| {
+            let weak = check.weak.iter().map(|(id, _)| id);
+            let all: HashSet<_> = check.reused.iter().flatten().chain(weak).collect();
+            all.len()
+        })
+    }
+}
+
 fn is_or_are(count: usize) -> String {
     match count {
         1 => "1 password is".into(),
@@ -31,10 +43,6 @@ fn is_or_are(count: usize) -> String {
 impl PassLocker {
     pub fn check_passwords(&mut self, cx: &mut Context<Self>) {
         let Some(main) = self.main() else { return };
-        if main.section != Section::Check {
-            main.check = CheckState::default();
-            return;
-        }
         let candidates = main.vault.data.passwords_to_check();
         let checked = cx.background_spawn(async move { PasswordCheck::of(&candidates) });
         main.check.running = Some(cx.spawn(async move |this, cx| {

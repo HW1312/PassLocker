@@ -20,6 +20,7 @@ mod import_page;
 mod installer;
 mod key;
 mod motion;
+mod navigation;
 mod panels;
 mod pipe;
 mod platform;
@@ -51,7 +52,7 @@ use gpui_kit::{
     *,
 };
 
-use app::{CloseModal, FocusSearch, LockNow, NewEntry, PassLocker};
+use app::{CloseModal, FocusSearch, GoTo, LockNow, NewEntry, PassLocker, SearchAll, Section};
 use extension::Interrupted;
 use setup_window::{Job, SetupWindow};
 
@@ -178,7 +179,16 @@ fn main() -> ExitCode {
             cx.bind_keys([
                 KeyBinding::new("ctrl-l", LockNow, None),
                 KeyBinding::new("ctrl-f", FocusSearch, None),
+                KeyBinding::new("ctrl-k", SearchAll, None),
                 KeyBinding::new("ctrl-n", NewEntry, None),
+                KeyBinding::new("ctrl-1", GoTo(Section::Passwords), None),
+                KeyBinding::new("ctrl-2", GoTo(Section::Authenticator), None),
+                KeyBinding::new("ctrl-3", GoTo(Section::Secrets), None),
+                KeyBinding::new("ctrl-4", GoTo(Section::Check), None),
+                KeyBinding::new("ctrl-5", GoTo(Section::Generator), None),
+                KeyBinding::new("ctrl-6", GoTo(Section::Import), None),
+                KeyBinding::new("ctrl-7", GoTo(Section::Trash), None),
+                KeyBinding::new("ctrl-,", GoTo(Section::Settings), None),
                 KeyBinding::new("escape", CloseModal, Some("PassLocker")),
             ]);
             cx.on_window_closed(|cx, _| {
