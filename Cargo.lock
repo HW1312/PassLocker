@@ -5247,7 +5247,7 @@ dependencies = [
 
 [[package]]
 name = "passlocker"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "async-channel",
  "gpui-kit",
@@ -7838,7 +7838,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
