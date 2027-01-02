@@ -21,6 +21,8 @@ globalThis.passlocker = (() => {
   const OTHER_CARD = /gift|loyal|member|bonus|voucher|insurance|(^|[^a-z])id.?card|geschenk|gutschein|kunden/i;
   const PAYMENT_FRAME = /js\.stripe|adyen|braintree|checkout\.com|mollie|worldpay|datatrans|saferpay|payment|credit.?card|card.?(number|field)/i;
 
+  const SHARED_ENDING = /(^|\.)(ac|co|com|edu|go|gob|gov|gv|ltd|me|ne|net|nom|or|org|plc|sch)\.[a-z]{2}$/;
+
   const seenPasswords = new WeakSet();
   const purposes = (input) => input.autocomplete.toLowerCase().split(/\s+/);
   const has = (input, ...names) => names.some((name) => purposes(input).includes(name));
@@ -230,12 +232,18 @@ globalThis.passlocker = (() => {
     return allInputs(document).some((input) => input.type === "password" && isShown(input));
   }
 
+  function shareDomain(host, other) {
+    const isAddress = /[\d\]]$/.test(host);
+    const domain = host.split(".").slice(SHARED_ENDING.test(host) ? -3 : -2).join(".");
+    return !isAddress && domain.includes(".") && `.${other}`.endsWith(`.${domain}`);
+  }
+
   function isOwnFrame() {
-    try {
-      return window.top.location.origin === location.origin;
-    } catch {
-      return false;
-    }
+    const top = [...location.ancestorOrigins].at(-1) ?? location.origin;
+    if (top === location.origin) return true;
+    if (!URL.canParse(top)) return false;
+    const { protocol, hostname } = new URL(top);
+    return protocol === "https:" && location.protocol === "https:" && shareDomain(location.hostname, hostname);
   }
 
   function flash(input) {
@@ -301,6 +309,7 @@ globalThis.passlocker = (() => {
       const limits = found.fresh.map((input) => input.maxLength).filter((limit) => limit > 0);
       return {
         origin: location.origin,
+        isOwnFrame: isOwnFrame(),
         longest: limits.length > 0 ? Math.min(...limits) : undefined,
         fields: [...logins, ...partsOf(findCard(all))],
         paysInOtherFrame: paysInOtherFrame(),

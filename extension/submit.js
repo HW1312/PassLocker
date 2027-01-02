@@ -46,9 +46,13 @@
     watching = setInterval(() => {
       checksGone = globalThis.passlocker.asksForPassword() ? 0 : checksGone + 1;
       const isGone = checksGone === CHECKS_GONE;
-      if (isGone || Date.now() > until) clearInterval(watching);
+      if (isGone || Date.now() > until) watching = clearInterval(watching);
       if (isGone) send({ type: "settled" });
     }, CHECK_PAUSE);
+  }
+
+  function leave() {
+    if (watching && window !== window.top) send({ type: "left" });
   }
 
   function capture(form) {
@@ -138,6 +142,7 @@
   });
   on("click", onClick);
   on("keydown", onKey);
+  on("pagehide", leave);
   chrome.runtime.onMessage.addListener(onMessage);
   if (window === window.top) arrive();
 })();

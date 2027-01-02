@@ -106,7 +106,7 @@
 
   function startList() {
     list.frame.focus();
-    list.port.postMessage({ type: "open", ...globalThis.passlocker.offersFor(list.input) });
+    list.port.postMessage({ type: "open", origin: location.origin, ...globalThis.passlocker.offersFor(list.input) });
   }
 
   function onConnect(port) {

@@ -12,6 +12,7 @@ const LONGEST_WAIT = 2 * 60_000;
 const WAIT_PAUSE = 600;
 const POPUP_TRIES = 8;
 const POPUP_PAUSE = 250;
+const AFTER_LEAVING = 1000;
 
 const script = (id, file) => ({
   id,
@@ -123,6 +124,18 @@ async function offer(tabId) {
   if (await look(tabId)) await chrome.tabs.sendMessage(tabId, { type: "offer" }, { frameId: 0 });
 }
 
+async function asksForPassword(tabId, frameId) {
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      func: () => globalThis.passlocker.asksForPassword(),
+    });
+    return result;
+  } catch {
+    return false;
+  }
+}
+
 const pause = (time) => new Promise((resolve) => setTimeout(resolve, time));
 let waiting;
 
@@ -183,6 +196,11 @@ const FROM_WEBSITE = {
   },
   async settled(_, { tab }) {
     await offer(tab.id);
+  },
+  async left(_, { tab, frameId }) {
+    if (tab.status === "loading") return;
+    await pause(AFTER_LEAVING);
+    if (!(await asksForPassword(tab.id, frameId))) await offer(tab.id);
   },
   async arrived({ asksForPassword }, { tab }) {
     const login = await kept(loginKey(tab.id));

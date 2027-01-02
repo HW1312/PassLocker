@@ -41,6 +41,7 @@ const app = connectApp();
 const { ask } = app;
 let tab;
 let page;
+let address;
 let opened = { isNew: false, isLogin: true, isCard: false };
 let refreshOnReturn = false;
 let clearing;
@@ -127,7 +128,7 @@ function showProblemAtField(status) {
   const actions = {
     not_running: ["Open PassLocker", openApp],
     locked: ["Unlock PassLocker", openApp],
-    not_allowed: ["Allow this browser in PassLocker", () => ask({ type: "find", url: tab.url })],
+    not_allowed: ["Allow this browser in PassLocker", () => ask({ type: "find", url: address })],
   };
   const notConnected = ["PassLocker is not connected", () => window.open(DOWNLOAD)];
   showActionAtField(...(actions[status] ?? notConnected));
@@ -169,10 +170,23 @@ async function findFields() {
     target,
     func: () => globalThis.passlocker?.look(),
   });
-  const origin = new URL(tab.url).origin;
+  const { origin } = new URL(tab.url);
   return frames
-    .filter(({ result }) => result?.origin === origin)
-    .map(({ documentId, result }) => ({ documentId, ...result }));
+    .filter(({ result }) => result?.isOwnFrame)
+    .map(({ documentId, result }) => ({ documentId, ...result }))
+    .sort((a, b) => (b.origin === origin) - (a.origin === origin));
+}
+
+async function findFieldsAtAddress() {
+  const { origin } = new URL(address);
+  return (await findFields()).filter((frame) => frame.origin === origin);
+}
+
+function addressOf(frames) {
+  const frame =
+    frames.find(({ fields }) => fields.some((field) => field !== "username")) ??
+    frames.find(({ fields }) => fields.length > 0);
+  return !frame || frame.origin === new URL(tab.url).origin ? tab.url : frame.origin;
 }
 
 function pickFrame(frames, login) {
@@ -184,12 +198,12 @@ function pickFrame(frames, login) {
 }
 
 async function fill(login, showAgain) {
-  const frame = pickFrame(await findFields(), login);
+  const frame = pickFrame(await findFieldsAtAddress(), login);
   if (!frame) {
     showAgain(message("Nothing to fill in here", "No matching field was found on this page. You can copy the login instead."));
     return;
   }
-  const reply = await ask({ type: "fill", url: tab.url, id: login.id, fields: frame.fields });
+  const reply = await ask({ type: "fill", url: address, id: login.id, fields: frame.fields });
   if (reply.status !== "filled") {
     showProblem(reply.status);
     return;
@@ -215,12 +229,12 @@ async function fillFrame(frame, values, hasCopiedCode = false) {
 const findNewFields = (frames) => frames.find(({ fields }) => fields.includes("fresh"));
 
 async function fillNewPassword() {
-  const frame = findNewFields(await findFields());
+  const frame = findNewFields(await findFieldsAtAddress());
   if (!frame) {
     close();
     return;
   }
-  const reply = await ask({ type: "generate", url: tab.url, longest: frame.longest });
+  const reply = await ask({ type: "generate", url: address, longest: frame.longest });
   if (reply.status === "generated") {
     await fillFrame(frame, { fresh: reply.password });
   } else {
@@ -229,7 +243,7 @@ async function fillNewPassword() {
 }
 
 async function copy(login, field, showAgain) {
-  const reply = await ask({ type: "copy", url: tab.url, id: login.id, field });
+  const reply = await ask({ type: "copy", url: address, id: login.id, field });
   if (reply.status === "copied") {
     showAgain(message("Copied", "PassLocker clears the clipboard in 30 seconds."));
   } else {
@@ -279,7 +293,7 @@ function loginRow(login, showAgain, { copyable, detailed, onlyCopies = false }) 
 
 function needsDetail(login, logins) {
   if (atField) return logins.filter(({ username }) => username === login.username).length > 1;
-  return login.title.toLowerCase() !== new URL(tab.url).hostname.replace(/^www\./, "");
+  return login.title.toLowerCase() !== new URL(address).hostname.replace(/^www\./, "");
 }
 
 function showLogins(logins, cards, { isNew, paysInOtherFrame }) {
@@ -375,11 +389,13 @@ async function start({ quiet = false } = {}) {
     show(message("No website here", "Open the page you want to log in to, then click this icon again."));
     return;
   }
-  document.getElementById("site").textContent = url.host;
-  const frames = atField ? [] : await findFields().catch(() => []);
+  const allFrames = atField ? [] : await findFields().catch(() => []);
+  address = atField ? opened.origin : addressOf(allFrames);
+  const frames = allFrames.filter(({ origin }) => origin === new URL(address).origin);
+  document.getElementById("site").textContent = new URL(address).host;
   const isCard = atField ? opened.isCard : frames.some(({ fields }) => fields.includes("card_number"));
-  const paysInOtherFrame = !isCard && frames.some((frame) => frame.paysInOtherFrame);
-  const reply = await ask({ type: "find", url: tab.url, quiet, cards: isCard || paysInOtherFrame });
+  const paysInOtherFrame = !isCard && allFrames.some((frame) => frame.paysInOtherFrame);
+  const reply = await ask({ type: "find", url: address, quiet, cards: isCard || paysInOtherFrame });
   if (reply.status !== "logins") {
     showProblem(reply.status);
     return;
@@ -415,7 +431,8 @@ for (const option of SWITCHES) {
 function onPageMessage(message) {
   if (message.type === "open") {
     clearTimeout(clearing);
-    opened = { isNew: message.isNew, isLogin: message.isLogin, isCard: message.isCard };
+    const { origin, isNew, isLogin, isCard } = message;
+    opened = { origin, isNew, isLogin, isCard };
     content.replaceChildren(copyOf("waiting"));
     attempt(start);
   } else if (message.type === "closed") {
